@@ -134,15 +134,24 @@ while :; do
     echo "claude-rotate: not every MCP change reached $account; launching anyway" >&2
   rm -f "$handoff"
 
-  echo "claude-rotate: launching as $account${session:+ (resuming $session)}" >&2
   args=()
+  resumed="$session"
   if [ -n "$session" ]; then
     args+=(--resume "$session")
   elif [ ${#first[@]} -gt 0 ]; then
     args+=(${first[@]+"${first[@]}"})
+    resumed="$(resumed_id ${first[@]+"${first[@]}"})"
     first=()
   fi
+  # A session resumed under another account would get the hostname as its Remote
+  # Control name: name it after the session (see remote_control_title).
+  rc_name=""
+  if [ -n "$resumed" ] && ! keeps_own_remote_control ${rest[@]+"${rest[@]}"}; then
+    rc_name="$(remote_control_title "$resumed")" || rc_name=""
+  fi
+  [ -n "$rc_name" ] && args+=("--remote-control=$rc_name")
   [ -n "$prompt" ] && args+=("$prompt")
+  echo "claude-rotate: launching as $account${session:+ (resuming $session)}${rc_name:+, Remote Control name \"$rc_name\"}" >&2
   # "default" runs with CLAUDE_CONFIG_DIR unset: the Keychain entry is keyed to the
   # variable, and an explicit ~/.claude is a different entry from none.
   config_env=()

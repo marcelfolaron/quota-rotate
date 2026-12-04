@@ -13,6 +13,71 @@ config_dir_of() { # config_dir_of <name>: "default" is ~/.claude itself
   if [ "$1" = "default" ]; then printf '%s\n' "$PRIMARY"; else printf '%s\n' "$BASE/$1"; fi
 }
 
+# The name a resumed session's Remote Control session gets: its title, when the
+# session had Remote Control on. Prints nothing otherwise.
+#
+# Claude Code names a new Remote Control session from the conversation's title, except
+# when the conversation's last Remote Control session belonged to another account: then
+# the name is the hostname and a random suffix. Each account switch resumes a session
+# under another account, so without a name from the launcher the session shows up on the
+# phone under the hostname. `--remote-control=<name>` names it outright; the flag also
+# turns Remote Control on, so it is given only when the session had it on.
+#
+# Read from the session's transcript (projects/ is shared by every account):
+#   on     its last `bridge-session` row names a Remote Control session
+#   title  its last custom title (/rename, --name), else its last AI-made title
+# Only rows that start a line count: the same text inside a message does not.
+remote_control_title() { # remote_control_title <session id>
+  local sid="$1" file
+  case "$sid" in '' | *[!0-9A-Za-z-]*) return 0 ;; esac
+  # The newest file when two projects hold the id.
+  file="$(ls -t "$PRIMARY"/projects/*/"$sid".jsonl 2>/dev/null | head -n 1)" || true
+  [ -n "$file" ] || return 0
+  { grep -E '^\{"type":"(bridge-session|custom-title|ai-title)"' "$file" 2>/dev/null || true; } | node -e '
+    const sid = process.argv[1]
+    let on = false, custom = "", ai = ""
+    const lines = require("fs").readFileSync(0, "utf8").split("\n")
+    for (const line of lines) {
+      let row
+      try { row = JSON.parse(line) } catch { continue }
+      if (row.sessionId !== sid) continue
+      if (row.type === "bridge-session") on = typeof row.bridgeSessionId === "string" && row.bridgeSessionId !== ""
+      else if (row.type === "custom-title" && typeof row.customTitle === "string") custom = row.customTitle
+      else if (row.type === "ai-title" && typeof row.aiTitle === "string") ai = row.aiTitle
+    }
+    const title = (custom.trim() || ai.trim()).replace(/\s+/g, " ")
+    if (on && title) process.stdout.write(title)
+  ' "$sid" || true
+}
+
+# What a first launch's resume flags name (-r <x>, --resume <x>, --resume=<x>): a session
+# id, or a title, for which remote_control_title finds no transcript. Nothing for the
+# picker (a bare --resume) or --continue.
+resumed_id() { # resumed_id <arg>...
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --resume=*) printf '%s' "${1#--resume=}"; return 0 ;;
+      -r | --resume) printf '%s' "${2:-}"; return 0 ;;
+    esac
+    shift
+  done
+  return 0
+}
+
+# True when the launcher must not name Remote Control: the arguments already set it (the
+# person named it or turned it on), or they start a -p run, which has no Remote Control.
+# Arguments after `--` are text, not flags.
+keeps_own_remote_control() { # keeps_own_remote_control <arg>...
+  local a
+  for a in "$@"; do
+    [ "$a" = "--" ] && return 1
+    case "$a" in
+      --remote-control | --remote-control=* | --rc | --rc=* | -p | --print) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 # The scripts drive the picker and the registry with node; the .ts picker needs type
 # stripping, which node runs without a flag from 22.18 (and 23.6) on.
 require_node() {

@@ -102,6 +102,125 @@ bash "$ROTATE" 2>/dev/null
 assert_no_file "$BASE/handoff.4000000000.json" &&
 assert_file "$BASE/handoff.$$.json" && ok
 
+# transcript <sid> <row>...: the session's transcript in the shared projects folder.
+transcript() {
+  local sid="$1"; shift
+  mkdir -p "$HOME/.claude/projects/-work-app"
+  printf '%s\n' "$@" >"$HOME/.claude/projects/-work-app/$sid.jsonl"
+}
+SID=0b5c2a1e-1111-4222-8333-444455556666
+RC_ROW="{\"type\":\"bridge-session\",\"sessionId\":\"$SID\",\"bridgeSessionId\":\"cse_abc\",\"lastSequenceNum\":0}"
+RC_OFF="{\"type\":\"bridge-session\",\"sessionId\":\"$SID\",\"bridgeSessionId\":\"\",\"lastSequenceNum\":0}"
+title_row() { printf '{"type":"custom-title","customTitle":"%s","sessionId":"%s"}' "$1" "${2:-$SID}"; }
+ai_row() { printf '{"type":"ai-title","aiTitle":"%s","sessionId":"%s"}' "$1" "${2:-$SID}"; }
+RESUME_TEXT="The account was switched because of a usage limit. Continue exactly where you left off."
+
+begin "a handoff names the Remote Control session after the session's title, before the resume prompt"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(ai_row "auto name")" "$(title_row "Paper lead")" '{"type":"user","message":{"content":"hi"}}'
+scenario "handoff work $SID rate_limit" "exit 0"
+out="$(bash "$ROTATE" 2>&1 >/dev/null)"
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Paper lead] [$RESUME_TEXT]" "$(launch_n 2)" "second argv" &&
+assert_contains "$out" "launching as work (resuming $SID), Remote Control name \"Paper lead\"" && ok
+
+begin "the last custom title wins, spaces folded"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")" "$(ai_row "auto name")" "$(title_row "Paper  verify ")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Paper verify]" "$(launch_n 2)" "second argv" && ok
+
+begin "a session with no custom title takes its last AI title"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$(ai_row "first auto")" "$RC_ROW" "$(ai_row "Memory review plan")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Memory review plan]" "$(launch_n 2)" "second argv" && ok
+
+begin "a session without Remote Control rows gets no flag"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$(title_row "Paper lead")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID]" "$(launch_n 2)" "second argv" && ok
+
+begin "a session whose last Remote Control row names no session gets no flag"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")" "$RC_OFF"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID]" "$(launch_n 2)" "second argv" && ok
+
+begin "rows of another session and row text inside a message do not count; no title, no flag"
+world; register default 90; register work 40; register personal 10
+OTHER=99999999-1111-4222-8333-444455556666
+transcript "$SID" "$RC_ROW" "$(title_row "Not mine" "$OTHER")" \
+  "{\"type\":\"user\",\"message\":{\"content\":\"$(title_row "Quoted" | sed 's/"/\\"/g')\"}}"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID]" "$(launch_n 2)" "second argv" && ok
+
+begin "a title that starts with a dash stays the flag's value"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "-p lead")"
+scenario "handoff work $SID rate_limit" "exit 0"
+bash "$ROTATE" 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=-p lead] [$RESUME_TEXT]" "$(launch_n 2)" "second argv" && ok
+
+begin "the person's own --rc is left alone"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" --rc --model opus 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--rc] [--model] [opus]" "$(launch_n 2)" "second argv" && ok
+
+begin "the person's own --remote-control=<name> is left alone"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" --remote-control=Mine 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Mine]" "$(launch_n 2)" "second argv" && ok
+
+begin "a -p run gets no Remote Control name"
+world; register default 5
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "exit 0"
+bash "$ROTATE" -r "$SID" -p hello 2>/dev/null
+# launch_n hides -p calls (they are probes there): read the log itself.
+assert_eq "ARGV: [-r] [$SID] [-p] [hello]" "$(grep '^ARGV:' "$LOG" | tail -n 1)" "argv" && ok
+
+begin "text after -- is not a flag: the name is still added"
+world; register default 90; register work 40; register personal 10
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "handoff work $SID threshold" "exit 0"
+bash "$ROTATE" -- --rc 2>/dev/null
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Paper lead] [--] [--rc]" "$(launch_n 2)" "second argv" && ok
+
+begin "a first launch that resumes by id (-r <id>) is named"
+world; register default 5
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "exit 0"
+bash "$ROTATE" -r "$SID" --model opus 2>/dev/null
+assert_eq "ARGV: [-r] [$SID] [--remote-control=Paper lead] [--model] [opus]" "$(launch_n 1)" "argv" && ok
+
+begin "a first launch that resumes by --resume=<id> is named"
+world; register default 5
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "exit 0"
+bash "$ROTATE" "--resume=$SID" 2>/dev/null
+assert_eq "ARGV: [--resume=$SID] [--remote-control=Paper lead]" "$(launch_n 1)" "argv" && ok
+
+begin "the picker, --continue and a resume by title are not named"
+world; register default 5
+transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
+scenario "exit 0" "exit 0" "exit 0"
+bash "$ROTATE" --resume 2>/dev/null
+bash "$ROTATE" -c 2>/dev/null
+bash "$ROTATE" -r "Paper lead" 2>/dev/null
+assert_eq "ARGV: [--resume]" "$(launch_n 1)" "picker" &&
+assert_eq "ARGV: [-c]" "$(launch_n 2)" "continue" &&
+assert_eq "ARGV: [-r] [Paper lead]" "$(launch_n 3)" "by title" && ok
+
 begin "no registry: a clear message and exit 1"
 world
 out="$(bash "$ROTATE" 2>&1)"; status=$?

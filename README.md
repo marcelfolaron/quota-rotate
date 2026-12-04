@@ -119,6 +119,15 @@ pending switch is waiting for.
   that nobody is there to answer.
 - After a rate-limit handoff the relaunch sends one prompt asking Claude to continue; a
   threshold handoff resumes idle.
+- The Remote Control session keeps the session's name. Claude Code names a new Remote
+  Control session after the conversation's title, but not when the conversation's last
+  one belonged to another account: then it uses the hostname and a random suffix, and the
+  phone shows that. Every handoff is such a resume, so the launcher names it itself with
+  `--remote-control=<title>`: the session's last custom title (`/rename`, `--name`), else
+  its last AI-made title. It does so only when the session had Remote Control on (its
+  transcript's last Remote Control row names a session), because the flag also turns
+  Remote Control on. A first launch that resumes by id (`cr -r <id>`) is named the same
+  way. Your own `--remote-control`/`--rc` and `-p` runs are left as they are.
 - Outside the launcher (plain `claude`) the mod still records and shows usage, and asks
   you to `/login` yourself when a switch is due. `/login` keeps the session in place but
   needs a click in the browser.
@@ -269,6 +278,12 @@ usage limit; it fails instead.
 - **Terminal wrappers.** A terminal that ships its own `claude` wrapper (cmux does) can
   break `claude plugin test`; set `CLAUDE_BIN` to the real binary for the scripts and
   the mod.
+- **Remote Control names.** The name is set once, when the session resumes: an AI-made
+  title that changes later does not follow. A `/rename` in the terminal reaches the
+  phone at the next switch at the latest. A session resumed with
+  `--continue`, the picker or by its title gets the name Claude Code chooses. A session
+  that had Remote Control on in an earlier run, but not in its last one, gets it back on
+  after a handoff.
 - **Project-scope installs do not probe.** Probes run with `--setting-sources user`, so
   install at the user scope (the default).
 
