@@ -5,7 +5,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { AccountUsage, Handoff } from '../types'
-import { END_SESSION_SCRIPT, SHIM_MARKER } from './policy'
+import { END_SESSION_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
 const HOME = '/home/u'
@@ -45,6 +45,10 @@ type Host = {
   probesFail: boolean
   /** The accounts the mod probed, in order. */
   probed: string[]
+  /** What PARENT_PID_SCRIPT prints: the PID of the process that started claude. '1' is the launcher of HANDOFF. */
+  parentPid: string
+  /** When set, PARENT_PID_SCRIPT exits 1, as with no `ps`. */
+  parentPidFails: boolean
   /** True once the mod ran the script that sends SIGTERM to the session. */
   isEnded: () => boolean
   handoff: () => Handoff | undefined
@@ -63,6 +67,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     agents: [],
     probesFail: false,
     probed: [],
+    parentPid: '1',
+    parentPidFails: false,
     isEnded: () => state.runs.some(argv => argv[0] === 'sh' && argv[2] === END_SESSION_SCRIPT),
     handoff: () => {
       const text = state.files.get(HANDOFF)
@@ -106,6 +112,10 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     if (argv[0] === 'rm') {
       state.files.delete(argv[2]!)
       return { value: ok }
+    }
+    if (argv[0] === 'sh' && argv[2] === PARENT_PID_SCRIPT) {
+      if (state.parentPidFails) return { value: { ...ok, exitCode: 1, stderr: 'sh: ps: command not found' } }
+      return { value: { ...ok, stdout: `${state.parentPid.padStart(6)}\n` } }
     }
     if (argv[1] === 'auth') return { value: { ...ok, stdout: JSON.stringify({ loggedIn: true, email: 'me@example.com', orgId: 'org-work' }) } }
     if (argv[0] === 'env') {
@@ -325,6 +335,53 @@ describe('handing off', () => {
     await $.session.measure(measure(97))
     await clock.advance(750)
     expect(h.runs.filter(argv => argv[2] === END_SESSION_SCRIPT).length).toBe(2)
+  })
+
+  test('the file names the ending session, also when another claude wrote its own id there meanwhile', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.turn.start({ text: 'build it', turnId: 't1' })
+    await $.session.measure(measure(96))
+    expect(h.handoff()?.sessionId).toBe('sess-1')
+    // A `claude -p` this session ran, with a copy of the mod from before 0.4.3, takes the file over.
+    h.files.set(HANDOFF, JSON.stringify({ ...h.handoff(), sessionId: 'child-run', cwd: '/scratch' }))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(750)
+    expect(h.isEnded()).toBe(true)
+    expect(h.handoff()).toEqual(expect.objectContaining({ sessionId: 'sess-1', cwd: '/work', to: 'personal', reason: 'threshold' }))
+  })
+})
+
+describe('a claude that a session runs from its shell', () => {
+  const PARENTS_FILE = JSON.stringify({ version: 1, from: 'work', to: 'personal', sessionId: 'the-session', cwd: '/work', reason: 'threshold', at: 'then' })
+
+  test('inherits the handoff path but neither removes nor writes the file, and never ends itself for a switch', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, { ...files(), [HANDOFF]: PARENTS_FILE })
+    h.parentPid = '4242'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start({ ...START, isInteractive: false })
+    expect(h.files.get(HANDOFF)).toBe(PARENTS_FILE)
+    await $.session.measure(measure(99))
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await clock.advance(5_000)
+    expect(h.files.get(HANDOFF)).toBe(PARENTS_FILE)
+    expect(h.isEnded()).toBe(false)
+    expect(h.logs.some(line => line.includes('started by another session (parent 4242)'))).toBe(true)
+    // It still records the account's reading: that is shared, not the launcher's.
+    expect(h.files.has(`${BASE}/usage/work.json`)).toBe(true)
+  })
+
+  test('when the parent cannot be read, the file is left alone as well', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, { ...files(), [HANDOFF]: PARENTS_FILE })
+    h.parentPidFails = true
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.measure(measure(99))
+    await clock.advance(5_000)
+    expect(h.files.get(HANDOFF)).toBe(PARENTS_FILE)
+    expect(h.isEnded()).toBe(false)
+    expect(h.logs.some(line => line.includes('launcher not checked (sh: ps: command not found)'))).toBe(true)
   })
 })
 

@@ -9,7 +9,9 @@ import {
   formatReset,
   isKnownFull,
   isStale,
+  handoffLauncherPid,
   matchAccount,
+  ownsHandoff,
   pickNext,
   probeArgv,
   probeVerdict,
@@ -195,5 +197,28 @@ describe('identity and formatting', () => {
     expect(formatReset(LATER, NOW)).toBe('in 1h 00m')
     expect(formatReset(EARLIER, NOW)).toBe('now')
     expect(formatReset(undefined, NOW)).toBe('')
+  })
+})
+
+describe('whose handoff file', () => {
+  const FILE = '/home/u/.claude-accounts/handoff.54373.json'
+
+  test('the launcher PID is the number in the file name', () => {
+    expect(handoffLauncherPid(FILE)).toBe(54373)
+    expect(handoffLauncherPid('handoff.7.json')).toBe(7)
+    expect(handoffLauncherPid('/x/handoff.json')).toBeUndefined()
+    expect(handoffLauncherPid('/x/handoff.12.json.bak')).toBeUndefined()
+    expect(handoffLauncherPid('/x/handoff.5/other.json')).toBeUndefined()
+    expect(handoffLauncherPid('/x/myhandoff.12.json')).toBeUndefined()
+  })
+
+  test("the file is this claude's only when that launcher is its parent", () => {
+    expect(ownsHandoff(FILE, '54373\n')).toBe(true)
+    expect(ownsHandoff(FILE, ' 54373 ')).toBe(true)
+    expect(ownsHandoff(FILE, '4242\n')).toBe(false)
+    expect(ownsHandoff(FILE, '543730\n')).toBe(false)
+    expect(ownsHandoff(FILE, '')).toBe(false)
+    expect(ownsHandoff(FILE, '54373 4242')).toBe(false)
+    expect(ownsHandoff('/x/handoff.json', '1')).toBe(false)
   })
 })

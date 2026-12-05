@@ -17,6 +17,17 @@ assert_contains "$(env_n 1)" "CLAUDE_CODE_PLUGIN_DIRS=$REPO" &&
 assert_contains "$(env_n 1)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 " &&
 assert_eq "ARGV: [--model] [opus]" "$(launch_n 1)" "argv" && ok
 
+begin "claude is the launcher's own child: the handoff file is named after claude's parent (the mod checks this)"
+world; register default 90; register work 40; register personal 10
+scenario "handoff work sid-9 threshold" "exit 0"
+bash "$ROTATE" 2>/dev/null
+for n in 1 2; do
+  line="$(env_n $n)"
+  named="$(printf '%s' "$line" | sed -E 's/.*QUOTA_ROTATE_HANDOFF=[^ ]*handoff\.([0-9]+)\.json .*/\1/')"
+  parent="$(printf '%s' "$line" | sed -E 's/.* PARENT=([0-9]+).*/\1/')"
+  assert_eq "$parent" "$named" "launch $n: the PID in the file name is claude's parent" || break
+done && ok
+
 begin "the default account runs with CLAUDE_CONFIG_DIR unset"
 world; register default 5; register work 40
 scenario "exit 0"

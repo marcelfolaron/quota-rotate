@@ -29,6 +29,8 @@ import {
   isInstalled,
   isStale,
   matchAccount,
+  ownsHandoff,
+  parentPidArgv,
   pickNext,
   probeArgv,
   probeVerdict,
@@ -92,6 +94,8 @@ let identity: Identity = {
   isInstalled: false,
 }
 let isIdentified = false
+/** How this process stands to the launcher, for the start line: under it, started by another session, or none. */
+let launcherNote = 'no launcher: switches are manual'
 /** Set from the moment a handoff is written until the process ends or the switch is given up. */
 let isSwitching = false
 let pending: Pending | undefined
@@ -279,6 +283,27 @@ function myPercent(snap: Snapshot, nowMs: number): number {
   return bindingPercent(snap[identity.me], nowMs)
 }
 
+/**
+ * The handoff path this process may use. Every `claude` started under a session inherits the
+ * launcher's QUOTA_ROTATE_HANDOFF, a `claude -p` a session runs from its Bash tool included. Such a
+ * run must neither write nor remove the file, or the launcher resumes that run instead of the
+ * session (2026-12-05). So the path counts only when the launcher it names started this claude.
+ * When that cannot be read, the session runs without the handoff: switches are manual.
+ */
+async function ownHandoffPath($: EngineInterface, offered: string | undefined): Promise<{ path: string | undefined; note: string }> {
+  if (offered === undefined || offered === '') return { path: undefined, note: 'no launcher: switches are manual' }
+  try {
+    const ran = await $.process.run(parentPidArgv(), { timeoutMs: 5_000 })
+    if (ran.exitCode !== 0) {
+      return { path: undefined, note: `launcher not checked (${(ran.stderr || ran.stdout).trim().slice(0, 120)}): switches are manual` }
+    }
+    if (ownsHandoff(offered, ran.stdout)) return { path: offered, note: 'under claude-rotate' }
+    return { path: undefined, note: `started by another session (parent ${ran.stdout.trim()}), not by claude-rotate: switches are manual` }
+  } catch (error) {
+    return { path: undefined, note: `launcher not checked (${String(error).slice(0, 120)}): switches are manual` }
+  }
+}
+
 async function writeHandoff($: EngineInterface, to: string, reason: Handoff['reason']): Promise<boolean> {
   if (identity.handoffPath === undefined) return false
   const handoff: Handoff = {
@@ -327,6 +352,9 @@ function giveUpSwitch($: EngineInterface, text: string): void {
 /** Ends this process with SIGTERM; the launcher takes over. Still alive after the grace period, the switch is handed back. */
 async function endSession($: EngineInterface, to: string): Promise<void> {
   try {
+    // The file names the session that ends. A claude with an older copy of this mod, run from a
+    // session's shell, can have written its own id there since switchTo did.
+    if (pending !== undefined) await writeHandoff($, to, pending.reason)
     const ran = await $.process.run(endSessionArgv(), { timeoutMs: 5_000 })
     if (ran.exitCode !== 0) {
       $.ui.log(`could not end the session: ${(ran.stderr || ran.stdout).trim().slice(0, 200)}`)
@@ -460,15 +488,20 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const home = (await $.env.get('HOME')) ?? ''
     const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
+    const isProbe = (await $.env.get('QUOTA_ROTATE_PROBE')) === '1'
+    const launcher = isProbe
+      ? { path: undefined, note: 'probe run' }
+      : await ownHandoffPath($, await $.env.get('QUOTA_ROTATE_HANDOFF'))
+    launcherNote = launcher.note
     identity = {
       ...identity,
       configDir,
       home,
       baseDir: `${home}/${BASE_DIR_NAME}`,
-      handoffPath: await $.env.get('QUOTA_ROTATE_HANDOFF'),
+      handoffPath: launcher.path,
       me: accountNameOf({ account: await $.env.get('QUOTA_ROTATE_ACCOUNT'), configDir, home }),
       claudeBin: (await $.env.get('CLAUDE_BIN')) ?? 'claude',
-      isProbe: (await $.env.get('QUOTA_ROTATE_PROBE')) === '1',
+      isProbe,
       isInteractive: e.isInteractive,
       isInstalled: isInstalled(await readIfExists($, `${configDir}/plugins/installed_plugins.json`)),
     }
@@ -524,7 +557,7 @@ export const register: Register = (on, options) => {
       [
         `account ${identity.me}`,
         `switch at ${identity.switchAt}%`,
-        identity.handoffPath ? 'under claude-rotate' : 'no launcher: switches are manual',
+        launcherNote,
         identity.isInstalled ? 'installed' : `loaded from ${$.plugin.root}`,
         ...(accounts.length === 0 ? ['no accounts registered: run /quota-setup'] : []),
       ].join(' · '),

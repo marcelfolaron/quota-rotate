@@ -220,6 +220,32 @@ export function endSessionArgv(): string[] {
   return ['sh', '-c', END_SESSION_SCRIPT]
 }
 
+/**
+ * Prints the PID of the process that started the Claude Code process this mod runs in: as for
+ * END_SESSION_SCRIPT, the shell's parent is that process, so this prints its parent. claude-rotate
+ * starts claude as its own child and names the handoff file after its own PID. A `claude` that a
+ * session runs from its Bash tool inherits QUOTA_ROTATE_HANDOFF too, but its parent is that
+ * session's shell.
+ */
+export const PARENT_PID_SCRIPT = 'ps -o ppid= -p "$PPID"'
+
+export function parentPidArgv(): string[] {
+  return ['sh', '-c', PARENT_PID_SCRIPT]
+}
+
+/** The launcher PID in a handoff path, as claude-rotate names the file: `handoff.<pid>.json`. */
+export function handoffLauncherPid(path: string): number | undefined {
+  const match = /(?:^|\/)handoff\.(\d+)\.json$/.exec(path)
+  return match ? Number(match[1]) : undefined
+}
+
+/** True when the launcher that the handoff path names started this claude; `parentPid` is PARENT_PID_SCRIPT's output. */
+export function ownsHandoff(path: string, parentPid: string): boolean {
+  const launcher = handoffLauncherPid(path)
+  const parent = /^\s*(\d+)\s*$/.exec(parentPid)
+  return launcher !== undefined && parent !== null && Number(parent[1]) === launcher
+}
+
 /** True when `~/.claude/plugins/installed_plugins.json` (its text) records this mod under any marketplace. */
 export function isInstalled(installedJson: string | undefined): boolean {
   if (!installedJson) return false
