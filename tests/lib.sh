@@ -51,7 +51,8 @@ world() {
   export QUOTA_ROTATE_NO_PROBE=1
   # The tests may run inside a session the launcher started: none of its variables may leak in.
   unset CLAUDE_CONFIG_DIR CLAUDE_CODE_PLUGIN_DIRS QUOTA_ROTATE_ACCOUNT QUOTA_ROTATE_HANDOFF QUOTA_ROTATE_PROBE \
-    QUOTA_ROTATE_LOAD_PLUGIN_DIR QUOTA_ROTATE_SWITCH_AT CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY 2>/dev/null || true
+    QUOTA_ROTATE_LOAD_PLUGIN_DIR QUOTA_ROTATE_SWITCH_AT CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY \
+    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG 2>/dev/null || true
   mkdir -p "$HOME/.claude/projects" "$HOME/.claude/plugins" "$HOME/.claude/skills" "$BASE/usage" "$FAKE"
   printf '{}\n' >"$HOME/.claude/settings.json"
   : >"$LOG"
@@ -74,9 +75,9 @@ install_fake_claude() {
 dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 {
   printf 'ARGV:'; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'
-  printf 'ENV: CLAUDE_CONFIG_DIR=%s QUOTA_ROTATE_ACCOUNT=%s QUOTA_ROTATE_HANDOFF=%s CLAUDE_CODE_PLUGIN_DIRS=%s QUOTA_ROTATE_PROBE=%s CLAUDE_CODE_OAUTH_TOKEN=%s ANTHROPIC_API_KEY=%s CWD=%s\n' \
+  printf 'ENV: CLAUDE_CONFIG_DIR=%s QUOTA_ROTATE_ACCOUNT=%s QUOTA_ROTATE_HANDOFF=%s CLAUDE_CODE_PLUGIN_DIRS=%s QUOTA_ROTATE_PROBE=%s CLAUDE_CODE_OAUTH_TOKEN=%s ANTHROPIC_API_KEY=%s CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=%s CWD=%s\n' \
     "${CLAUDE_CONFIG_DIR-<unset>}" "${QUOTA_ROTATE_ACCOUNT-<unset>}" "${QUOTA_ROTATE_HANDOFF-<unset>}" \
-    "${CLAUDE_CODE_PLUGIN_DIRS-<unset>}" "${QUOTA_ROTATE_PROBE-<unset>}" "${CLAUDE_CODE_OAUTH_TOKEN-<unset>}" "${ANTHROPIC_API_KEY-<unset>}" "$PWD"
+    "${CLAUDE_CODE_PLUGIN_DIRS-<unset>}" "${QUOTA_ROTATE_PROBE-<unset>}" "${CLAUDE_CODE_OAUTH_TOKEN-<unset>}" "${ANTHROPIC_API_KEY-<unset>}" "${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-<unset>}" "$PWD"
 } >>"$FAKE_CLAUDE_DIR/calls.log"
 status_file="$FAKE_CLAUDE_DIR/status.$(printf '%s' "$dir" | tr '/' '_').json"
 case "${1:-}" in

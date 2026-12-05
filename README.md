@@ -128,6 +128,11 @@ pending switch is waiting for.
   transcript's last Remote Control row names a session), because the flag also turns
   Remote Control on. A first launch that resumes by id (`cr -r <id>`) is named the same
   way. Your own `--remote-control`/`--rc` and `-p` runs are left as they are.
+- The relaunch does not stop at "This session belongs to another account". Claude Code
+  2.1.337 asks that before a session started under one account sends anything under
+  another, and between accounts that do not know each other it offers only Exit, Change
+  login and Copy; Copy goes on in a new session id. The launcher starts Claude with
+  `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`, so the same session goes on, as before 2.1.337.
 - Outside the launcher (plain `claude`) the mod still records and shows usage, and asks
   you to `/login` yourself when a switch is due. `/login` keeps the session in place but
   needs a click in the browser.
@@ -284,6 +289,14 @@ usage limit; it fails instead.
   `--continue`, the picker or by its title gets the name Claude Code chooses. A session
   that had Remote Control on in an earlier run, but not in its last one, gets it back on
   after a handoff.
+- **The account question.** With the question off, a handoff sends the conversation's
+  history to the next account without asking, as every handoff did before Claude Code
+  2.1.337. When the accounts are in different organizations, the next organization's
+  admins may be able to read it. To keep the question, set the variable yourself, even
+  empty (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= cr`): the launcher leaves a value you set.
+  A session in an organization that keeps conversations for a limited time is asked
+  anyway. Plain `claude` and `/login` still ask; to stop that too, put the variable in
+  the `env` of the shared `settings.json`.
 - **Project-scope installs do not probe.** Probes run with `--setting-sources user`, so
   install at the user scope (the default).
 

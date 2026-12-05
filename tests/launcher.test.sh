@@ -14,6 +14,7 @@ assert_contains "$(env_n 1)" "CLAUDE_CONFIG_DIR=$BASE/personal" &&
 assert_contains "$(env_n 1)" "QUOTA_ROTATE_ACCOUNT=personal" &&
 assert_contains "$(env_n 1)" "QUOTA_ROTATE_HANDOFF=$BASE/handoff." &&
 assert_contains "$(env_n 1)" "CLAUDE_CODE_PLUGIN_DIRS=$REPO" &&
+assert_contains "$(env_n 1)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 " &&
 assert_eq "ARGV: [--model] [opus]" "$(launch_n 1)" "argv" && ok
 
 begin "the default account runs with CLAUDE_CONFIG_DIR unset"
@@ -39,8 +40,16 @@ assert_eq "ARGV: [-r] [old-session] [--model] [opus]" "$(launch_n 1)" "first arg
 assert_contains "$(launch_n 2)" "[--resume] [sid-123] [The account was switched because of a usage limit. Continue exactly where you left off.] [--model] [opus]" "second argv" &&
 assert_contains "$(env_n 2)" "QUOTA_ROTATE_ACCOUNT=work" &&
 assert_contains "$(env_n 2)" "CLAUDE_CONFIG_DIR=$BASE/work" &&
+assert_contains "$(env_n 2)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 " &&
 assert_contains "$out" "handoff personal -> work (rate_limit)" &&
 assert_no_file "$BASE/handoff.$$.json" && ok
+
+begin "the account question: a value the caller set is kept, an empty one too"
+world; register default 90; register work 40; register personal 10
+scenario "handoff work sid-7 threshold" "exit 0"
+CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= bash "$ROTATE" 2>/dev/null
+assert_contains "$(env_n 1)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= CWD=" &&
+assert_contains "$(env_n 2)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= CWD=" && ok
 
 begin "a threshold handoff resumes without a prompt; a second handoff follows the first"
 world; register default 90; register work 40; register personal 10

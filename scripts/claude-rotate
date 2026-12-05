@@ -66,6 +66,13 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
   echo "claude-rotate: ANTHROPIC_API_KEY is set and outranks a subscription login; unsetting it for this run" >&2
   unset ANTHROPIC_API_KEY
 fi
+# Claude Code 2.1.337 asks "This session belongs to another account" before a
+# session started under one account sends anything under another, and between
+# accounts that do not know each other it offers only Exit, Change login and Copy
+# (a new session id). A handoff is that move on purpose, so the sessions this
+# launcher starts go on without the question. A value you set yourself, even an
+# empty one (which keeps the question), is left as it is.
+export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-1}"
 
 # A handoff file is named after the launcher that owns it and removed when that
 # launcher exits; one left by a launcher that is gone (killed, machine rebooted)
