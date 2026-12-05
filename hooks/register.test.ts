@@ -367,7 +367,7 @@ describe('a claude that a session runs from its shell', () => {
     await clock.advance(5_000)
     expect(h.files.get(HANDOFF)).toBe(PARENTS_FILE)
     expect(h.isEnded()).toBe(false)
-    expect(h.logs.some(line => line.includes('started by another session (parent 4242)'))).toBe(true)
+    expect(h.logs.some(line => line.includes('not started by claude-rotate (parent 4242): switches are manual'))).toBe(true)
     // It still records the account's reading: that is shared, not the launcher's.
     expect(h.files.has(`${BASE}/usage/work.json`)).toBe(true)
   })

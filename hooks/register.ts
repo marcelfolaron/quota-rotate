@@ -94,7 +94,7 @@ let identity: Identity = {
   isInstalled: false,
 }
 let isIdentified = false
-/** How this process stands to the launcher, for the start line: under it, started by another session, or none. */
+/** How this process stands to the launcher, for the start line: under it, not started by it, or no launcher. */
 let launcherNote = 'no launcher: switches are manual'
 /** Set from the moment a handoff is written until the process ends or the switch is given up. */
 let isSwitching = false
@@ -286,9 +286,11 @@ function myPercent(snap: Snapshot, nowMs: number): number {
 /**
  * The handoff path this process may use. Every `claude` started under a session inherits the
  * launcher's QUOTA_ROTATE_HANDOFF, a `claude -p` a session runs from its Bash tool included. Such a
- * run must neither write nor remove the file, or the launcher resumes that run instead of the
- * session (2026-12-05). So the path counts only when the launcher it names started this claude.
- * When that cannot be read, the session runs without the handoff: switches are manual.
+ * run must neither write nor remove the file, or the launcher resumes that run instead of the session
+ * (2026-12-05). A session moved to the background runs under Claude Code's background host, not
+ * under the launcher, which still waits on its own claude. So the path counts only when the launcher
+ * it names started this claude. When that cannot be read, the session runs without the handoff:
+ * switches are manual.
  */
 async function ownHandoffPath($: EngineInterface, offered: string | undefined): Promise<{ path: string | undefined; note: string }> {
   if (offered === undefined || offered === '') return { path: undefined, note: 'no launcher: switches are manual' }
@@ -298,7 +300,7 @@ async function ownHandoffPath($: EngineInterface, offered: string | undefined): 
       return { path: undefined, note: `launcher not checked (${(ran.stderr || ran.stdout).trim().slice(0, 120)}): switches are manual` }
     }
     if (ownsHandoff(offered, ran.stdout)) return { path: offered, note: 'under claude-rotate' }
-    return { path: undefined, note: `started by another session (parent ${ran.stdout.trim()}), not by claude-rotate: switches are manual` }
+    return { path: undefined, note: `not started by claude-rotate (parent ${ran.stdout.trim()}): switches are manual` }
   } catch (error) {
     return { path: undefined, note: `launcher not checked (${String(error).slice(0, 120)}): switches are manual` }
   }

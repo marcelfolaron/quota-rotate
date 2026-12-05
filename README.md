@@ -123,7 +123,7 @@ pending switch is waiting for.
   under a session inherits the launcher's variables, a `claude -p` the session runs from
   its Bash tool included. The mod uses the file only when the launcher that named it
   (`handoff.<pid>.json`) is its claude's parent process. Any other claude neither writes
-  nor removes it, and its start line says "started by another session". Just before it
+  nor removes it, and its start line says "not started by claude-rotate". Just before it
   ends the session, the mod writes the file once more, so the file always names the
   session that ends. (Before 0.4.3 a test run of `claude -p` could put its own id there,
   and the launcher resumed that run instead of the session.)
@@ -292,8 +292,13 @@ usage limit; it fails instead.
   break `claude plugin test`; set `CLAUDE_BIN` to the real binary for the scripts and
   the mod. The handoff needs claude to be the launcher's own child: a wrapper that
   starts Claude Code with `exec` (cmux's does) is fine. A wrapper that stays in between
-  makes the session say "started by another session" at start and not switch; set
+  makes the session say "not started by claude-rotate" at start and not switch; set
   `CLAUDE_BIN` to the real binary then.
+- **Background sessions do not switch.** A session moved to the background runs under
+  Claude Code's background host, not under the launcher, so it does not take the
+  handoff: at its limit it stays, and you move it with `/login` or resume it with `cr`.
+  (Before 0.4.3 it ended itself, and the launcher resumed it only when its own terminal
+  session ended.)
 - **Remote Control names.** The name is set once, when the session resumes: an AI-made
   title that changes later does not follow. A `/rename` in the terminal reaches the
   phone at the next switch at the latest. A session resumed with
