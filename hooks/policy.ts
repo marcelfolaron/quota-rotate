@@ -300,13 +300,16 @@ export function sdkEndDelayMs(answer: string, baseMs: number): number {
   return baseMs + Math.ceil((3 * answer.length) / 100)
 }
 
+/** Tools that leave work behind their call without a task id in the result: a watch, a workflow, a scheduled wakeup. */
+const LEAVES_WORK: ReadonlySet<string> = new Set(['Monitor', 'Workflow', 'CronCreate', 'ScheduleWakeup'])
+
 /** The id of the background task a tool call left running, `''` when it started one without naming it, else undefined. */
 export function startedTaskId(toolName: string, input: unknown, response: unknown): string | undefined {
   const id = (response as { backgroundTaskId?: unknown } | null | undefined)?.backgroundTaskId
   if (typeof id === 'string' && id !== '') return id
   const isBackground = (input as { run_in_background?: unknown } | null | undefined)?.run_in_background === true
   // Agents are left out: $.agent.list() reports them.
-  return (isBackground && toolName !== 'Agent') || toolName === 'Monitor' || toolName === 'Workflow' ? '' : undefined
+  return (isBackground && toolName !== 'Agent') || LEAVES_WORK.has(toolName) ? '' : undefined
 }
 
 /** The task ids a background-task notification reports as ended. */

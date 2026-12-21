@@ -501,6 +501,23 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
   })
 
+  test('a session with a scheduled wakeup stays: nothing else would fire it', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: [], session_crons: [{ id: 'c1' }] } as never)
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.start({ text: 'stop it', turnId: 't2' })
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: [], session_crons: [] } as never)
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
   test('a session the host closes meanwhile is not signalled', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })

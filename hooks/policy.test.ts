@@ -256,6 +256,7 @@ describe('an SDK session', () => {
     expect(startedTaskId('Bash', {}, { backgroundTaskId: 'b1' })).toBe('b1')
     expect(startedTaskId('Bash', { run_in_background: true }, 'text')).toBe('')
     expect(startedTaskId('Monitor', {}, {})).toBe('')
+    expect(startedTaskId('ScheduleWakeup', { delaySeconds: 60 }, {})).toBe('')
     expect(startedTaskId('Agent', { run_in_background: true }, {})).toBeUndefined()
     expect(startedTaskId('Bash', { command: 'ls' }, { stdout: '' })).toBeUndefined()
     expect(endedTaskIds('<task-id>b1</task-id><status>completed</status>')).toEqual(['b1'])

@@ -155,8 +155,8 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
 - The launcher picks the account, then **becomes** claude (`exec`) with the arguments
   exactly as given. There is one process, one launch and no handoff loop. Exit status,
   signals, stdin and stdout are claude's own; the launcher writes to stderr only.
-- When the account runs out, the mod waits until nothing runs: no turn, no agent and no
-  background task, after a hard limit too. It then sends the host one `ui_log` line and
+- When the account runs out, the mod waits until nothing runs: no turn, no agent, no
+  background task and no scheduled wakeup, after a hard limit too. It then sends the host one `ui_log` line and
   ends the process (exit status 143). It sends no prompt of its own.
 - The host starts claude again for its next turn, with its own `--resume`. The launcher
   puts that session on the account the mod noted for it

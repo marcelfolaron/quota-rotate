@@ -122,6 +122,8 @@ const turns = new Set<string>()
 let backgroundTasks: BackgroundTask[] = []
 /** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none, so an SDK session keeps its own count. */
 let startedTasks: string[] = []
+/** The wakeups the last `Stop` reported (cron, /loop): they fire in this process alone, so an SDK session with one stays. */
+let scheduledWakeups = 0
 /** Whether a main turn ended in this process: an SDK session never ends itself before its first. */
 let hasFinishedTurn = false
 /** Counts main turns begun: an SDK session's end, scheduled at one count, is off once another turn began. */
@@ -395,6 +397,7 @@ async function sdkBusyWith($: EngineInterface): Promise<string | undefined> {
   }
   const tasks = startedTasks.length + backgroundTasks.filter(task => task.status === 'running' || task.status === 'pending').length
   if (tasks > 0) return tasks === 1 ? 'the background task' : `${tasks} background tasks`
+  if (scheduledWakeups > 0) return 'the scheduled work'
   return undefined
 }
 
@@ -587,6 +590,7 @@ export const register: Register = (on, options) => {
     turns.clear()
     backgroundTasks = []
     startedTasks = []
+    scheduledWakeups = 0
     hasFinishedTurn = false
     turnCount = 0
     endingAt = undefined
@@ -734,6 +738,7 @@ export const register: Register = (on, options) => {
 
   on('classic.Stop', async ($, e, next) => {
     startedTasks = []
+    scheduledWakeups = e.session_crons?.length ?? 0
     backgroundTasks = (e.background_tasks ?? []).map(task => ({
       id: task.id,
       type: task.type,
