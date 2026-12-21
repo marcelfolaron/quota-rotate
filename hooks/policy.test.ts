@@ -260,6 +260,7 @@ describe('an SDK session', () => {
     expect(startedTaskId('Agent', { run_in_background: true }, {})).toBeUndefined()
     expect(startedTaskId('Bash', { command: 'ls' }, { stdout: '' })).toBeUndefined()
     expect(endedTaskIds('<task-id>b1</task-id><status>completed</status>')).toEqual(['b1'])
+    expect(endedTaskIds('<task-id>b1</task-id><tool-use-id>toolu_1</tool-use-id><status>completed</status>')).toEqual(['b1', 'toolu_1'])
     expect(endedTaskIds('<task-id>b1</task-id><status>running</status>')).toEqual([])
   })
 })

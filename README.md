@@ -166,8 +166,9 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
 - With `--account`, or when only the output is stream-json, the mod never ends the session.
 
 The host must treat an exit between turns as normal and resume the session. A prompt that
-it sends in the moment claude ends fails with the exit; it has to be sent again. A task
-that a tool started without giving its id is waited for until a turn ends normally.
+it sends in the moment claude ends fails with the exit; it has to be sent again. A
+wakeup scheduled in a turn that then hit the limit keeps the session where it is until a
+turn ends normally again, after the reset at the latest.
 
 ## Accounts on disk
 

@@ -121,7 +121,7 @@ const turns = new Set<string>()
 /** The background tasks the last `Stop` reported. */
 let backgroundTasks: BackgroundTask[] = []
 /** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none, so an SDK session keeps its own count. */
-let startedTasks: string[] = []
+let startedTasks: { id: string; toolUseId: string }[] = []
 /** The wakeups the last `Stop` reported (cron, /loop): they fire in this process alone, so an SDK session with one stays. */
 let scheduledWakeups = 0
 /** Whether a main turn ended in this process: an SDK session never ends itself before its first. */
@@ -130,8 +130,8 @@ let hasFinishedTurn = false
 let turnCount = 0
 /** The turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
 let endingAt: number | undefined
-/** What the last main turn answered: its length sets how long an SDK session waits before it ends. */
-let lastAnswer = ''
+/** Characters the last main turn put out: they set how long an SDK session waits before it ends. */
+let outputLength = 0
 
 function parseJson<T>(text: string): T | undefined {
   try {
@@ -411,16 +411,19 @@ function giveUpSwitch($: EngineInterface, text: string): void {
 /** Ends this process with SIGTERM; the launcher takes over. Still alive after the grace period, the switch is handed back. */
 async function endSession($: EngineInterface, to: string): Promise<void> {
   try {
+    // The file names the session that ends. A claude with an older copy of this mod, run from a
+    // session's shell, can have written its own id there since switchTo did.
     if (identity.isSdk) {
       endingAt = undefined
       // The host can have closed the session, or sent the next prompt, since the switch was scheduled.
       if (pending === undefined) return
+      const checkedAt = turnCount
+      await writeHandoff($, to, pending.reason)
       if ((await busyWith($, false)) !== undefined) return
+      // The checks took time themselves: nothing awaits between this line and the signal.
+      if (pending === undefined || turnCount !== checkedAt) return
       $.ui.log(`${identity.me} is out of quota: this process ends, and the next turn resumes the session as ${to}`)
-    }
-    // The file names the session that ends. A claude with an older copy of this mod, run from a
-    // session's shell, can have written its own id there since switchTo did.
-    if (pending !== undefined) await writeHandoff($, to, pending.reason)
+    } else if (pending !== undefined) await writeHandoff($, to, pending.reason)
     const ran = await $.process.run(endSessionArgv(), { timeoutMs: 5_000 })
     if (ran.exitCode !== 0) {
       $.ui.log(`could not end the session: ${(ran.stderr || ran.stdout).trim().slice(0, 200)}`)
@@ -455,7 +458,7 @@ async function attemptSwitch($: EngineInterface): Promise<void> {
     const scheduledAt = turnCount
     if (endingAt === scheduledAt) return
     endingAt = scheduledAt
-    $.clock.after(sdkEndDelayMs(lastAnswer, EXIT_DELAY_MS), () => {
+    $.clock.after(sdkEndDelayMs(outputLength, EXIT_DELAY_MS), () => {
       // A turn began meanwhile: its own end schedules the next try, a full delay after its result.
       if (turnCount === scheduledAt) void endSession($, to)
     })
@@ -594,7 +597,7 @@ export const register: Register = (on, options) => {
     hasFinishedTurn = false
     turnCount = 0
     endingAt = undefined
-    lastAnswer = ''
+    outputLength = 0
     await loadRegistry($)
     await refreshSnapshot($)
     await identify($)
@@ -691,6 +694,7 @@ export const register: Register = (on, options) => {
   on('turn.start', ($, e, next) => {
     turns.add(e.turnId)
     turnCount += 1
+    if (e.agentId === undefined) outputLength = 0
     return next(e)
   })
 
@@ -700,7 +704,7 @@ export const register: Register = (on, options) => {
     turns.delete(e.turnId)
     if (e.agentId === undefined) {
       hasFinishedTurn = true
-      lastAnswer = e.answer
+      outputLength += e.answer.length
     }
     if (e.agentId === undefined) await attemptSwitch($)
     return result
@@ -722,15 +726,18 @@ export const register: Register = (on, options) => {
   })
 
   on('classic.PostToolUse', ($, e, next) => {
-    const id = identity.isSdk ? startedTaskId(e.tool_name, e.tool_input, e.tool_response) : undefined
-    if (id !== undefined) startedTasks.push(id)
+    if (identity.isSdk) {
+      const id = startedTaskId(e.tool_name, e.tool_input, e.tool_response)
+      if (id !== undefined) startedTasks.push({ id, toolUseId: e.tool_use_id })
+      outputLength += JSON.stringify(e.tool_response ?? '').length
+    }
     return next(e)
   })
 
   on('prompt.submit', ($, e, next) => {
     if (identity.isSdk && e.origin.kind === 'task-notification') {
       const ended = endedTaskIds(e.text)
-      startedTasks = startedTasks.filter(id => !ended.includes(id))
+      startedTasks = startedTasks.filter(task => !ended.includes(task.id) && !ended.includes(task.toolUseId))
       backgroundTasks = backgroundTasks.filter(task => !ended.includes(task.id))
     }
     return next(e)

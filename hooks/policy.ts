@@ -293,11 +293,12 @@ export function isUsableNext(
 /**
  * How long an SDK session stays idle before it ends. Claude Code does not wait for a slow reader when
  * it is signalled, so a long result still in the pipe would be cut off: the wait grows with the
- * answer. The stream carries it up to three times (deltas, message, result), and the pace of 100
+ * turn's output (its tool results and its answer). The stream carries an answer up to three times
+ * (deltas, message, result), and the pace of 100
  * characters a millisecond is far below what a host reads.
  */
-export function sdkEndDelayMs(answer: string, baseMs: number): number {
-  return baseMs + Math.ceil((3 * answer.length) / 100)
+export function sdkEndDelayMs(outputLength: number, baseMs: number): number {
+  return baseMs + Math.ceil((3 * outputLength) / 100)
 }
 
 /** Tools that leave work behind their call without a task id in the result: a watch, a workflow, a scheduled wakeup. */
@@ -312,10 +313,10 @@ export function startedTaskId(toolName: string, input: unknown, response: unknow
   return (isBackground && toolName !== 'Agent') || LEAVES_WORK.has(toolName) ? '' : undefined
 }
 
-/** The task ids a background-task notification reports as ended. */
+/** The ids a background-task notification reports as ended: the task's, and that of the tool call that started it. */
 export function endedTaskIds(notification: string): string[] {
   if (!/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(notification)) return []
-  return [...notification.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)].map(match => match[1]!)
+  return [...notification.matchAll(/<(task-id|tool-use-id)>\s*([^<\s]+)\s*<\/\1>/g)].map(match => match[2]!)
 }
 
 /** True when `~/.claude/plugins/installed_plugins.json` (its text) records this mod under any marketplace. */

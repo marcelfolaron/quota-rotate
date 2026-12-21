@@ -51,6 +51,8 @@ type Host = {
   ownPid: string
   /** When set, `$.agent.list()` fails. */
   agentsFail: boolean
+  /** When set, `$.agent.list()` answers once it resolves. */
+  agentsGate?: Promise<void>
   /** When set, PARENT_PID_SCRIPT exits 1, as with no `ps`. */
   parentPidFails: boolean
   /** True once the mod ran the script that sends SIGTERM to the session. */
@@ -145,7 +147,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     return { value: { command: e.name } }
   })
   on('command.list', () => ({ value: [] }))
-  on('agent.list', () => {
+  on('agent.list', async () => {
+    await state.agentsGate
     if (state.agentsFail) throw new Error('no agent list')
     return { value: state.agents as never }
   })
@@ -498,6 +501,57 @@ describe('under an SDK host', () => {
     await $.turn.start({ text: 'n', turnId: 't2' })
     await $.turn.complete({ ...turnDone('t2'), reason: 'error' as const })
     await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a turn that begins while the last check runs is not cut off', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'one', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
+    let open = () => {}
+    h.agentsGate = new Promise<void>(resolve => { open = resolve })
+    const passing = clock.advance(800)
+    await $.turn.start({ text: 'two', turnId: 't2' })
+    open()
+    await passing
+    await clock.advance(50)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a watch started without a task id is released by its tool call id', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.classic.PostToolUse({ tool_name: 'Monitor', tool_input: {}, tool_response: {}, tool_use_id: 'toolu_9' } as never)
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(60_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit({ text: '<task-id>m1</task-id><tool-use-id>toolu_9</tool-use-id><status>completed</status>', origin: { kind: 'task-notification' } } as never)
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.turn.complete({ ...turnDone('t2'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a long tool result counts for the wait as well', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.classic.PostToolUse({ tool_name: 'Read', tool_input: {}, tool_response: 'x'.repeat(500_000), tool_use_id: 'x' } as never)
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(15_000)
+    expect(h.isEnded()).toBe(false)
+    await clock.advance(1_000)
     expect(h.isEnded()).toBe(true)
   })
 
