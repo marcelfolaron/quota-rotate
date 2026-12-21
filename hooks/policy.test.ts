@@ -6,9 +6,12 @@ import {
   bindingPercent,
   clampThreshold,
   effectivePercent,
+  endedTaskIds,
   formatReset,
   isKnownFull,
+  isSdkSession,
   isStale,
+  isUsableNext,
   handoffLauncherPid,
   matchAccount,
   ownsHandoff,
@@ -16,6 +19,8 @@ import {
   probeArgv,
   probeVerdict,
   rankCandidates,
+  sdkNextPath,
+  startedTaskId,
 } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
@@ -220,5 +225,40 @@ describe('whose handoff file', () => {
     expect(ownsHandoff(FILE, '')).toBe(false)
     expect(ownsHandoff(FILE, '54373 4242')).toBe(false)
     expect(ownsHandoff('/x/handoff.json', '1')).toBe(false)
+  })
+})
+
+describe('an SDK session', () => {
+  test('is the claude whose PID the launcher passed', () => {
+    expect(isSdkSession('77', '77\n')).toBe(true)
+    expect(isSdkSession('77', '777\n')).toBe(false)
+    expect(isSdkSession('', '')).toBe(false)
+  })
+
+  test('goes on under the noted account while the note is recent and the account usable', () => {
+    const next = { version: 1 as const, from: 'personal', to: 'work', sessionId: 's1', cwd: '/w', reason: 'rate_limit' as const, at: EARLIER }
+    const snap: Snapshot = { work: reading('work', { five_hour: { percentUsed: 30, resetsAt: LATER } }) }
+    expect(isUsableNext(next, 's1', REGISTRY, snap, NOW, 95)).toBe(true)
+    expect(isUsableNext(next, 's2', REGISTRY, snap, NOW, 95)).toBe(false)
+    expect(isUsableNext(next, 's1', REGISTRY, snap, NOW + 3_600_000, 95)).toBe(false)
+    expect(isUsableNext({ ...next, to: 'gone' }, 's1', REGISTRY, snap, NOW, 95)).toBe(false)
+    expect(isUsableNext(next, 's1', { work: { configDir: '/x/work', enabled: false } }, snap, NOW, 95)).toBe(false)
+    expect(isUsableNext(next, 's1', REGISTRY, { work: reading('work', { five_hour: { percentUsed: 96, resetsAt: LATER } }) }, NOW, 95)).toBe(false)
+  })
+
+  test('its note is a file only for a plain id', () => {
+    expect(sdkNextPath('/b', 'ab-12')).toBe('/b/sdk-next/ab-12.json')
+    expect(sdkNextPath('/b', '../x')).toBeUndefined()
+    expect(sdkNextPath('/b', '')).toBeUndefined()
+  })
+
+  test('counts the background tasks tool calls leave running, and their ends', () => {
+    expect(startedTaskId('Bash', {}, { backgroundTaskId: 'b1' })).toBe('b1')
+    expect(startedTaskId('Bash', { run_in_background: true }, 'text')).toBe('')
+    expect(startedTaskId('Monitor', {}, {})).toBe('')
+    expect(startedTaskId('Agent', { run_in_background: true }, {})).toBeUndefined()
+    expect(startedTaskId('Bash', { command: 'ls' }, { stdout: '' })).toBeUndefined()
+    expect(endedTaskIds('<task-id>b1</task-id><status>completed</status>')).toEqual(['b1'])
+    expect(endedTaskIds('<task-id>b1</task-id><status>running</status>')).toEqual([])
   })
 })

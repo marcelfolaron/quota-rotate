@@ -8,6 +8,9 @@
 #   claude-rotate -r <id|name>        resume that session
 #   claude-rotate --continue          most recent session in this directory
 #
+# Started by a program over stream-json (the Agent SDK), it picks the account and then
+# becomes claude, with the arguments as given: that program owns every restart.
+#
 # Accounts live under ~/.claude-accounts/<name>/ (see quota-accounts). The
 # account named "default" is ~/.claude itself.
 #
@@ -25,7 +28,7 @@ RESUME_PROMPT="${QUOTA_ROTATE_RESUME_PROMPT:-The account was switched because of
 
 case "${1:-}" in
   -h|--help)
-    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
 esac
@@ -38,11 +41,21 @@ if [ "${1:-}" = "--account" ]; then
   shift 2
 fi
 
+# A host that speaks stream-json has claude's stdin and stdout, and tells each claude it starts
+# about its MCP servers, hooks and permission prompts. A second claude behind the same pipes
+# would know none of that, so there is no handoff loop for it: see launch_for_host.
+host_mode="$(sdk_host_mode "$@")"
+if [ -n "$host_mode" ]; then
+  # The host writes to stdin at once. Nothing the launcher runs before claude may read it.
+  exec 3<&0 </dev/null
+fi
+
 # A resume flag from the command line applies to the first launch only; after a
 # handoff the session id comes from the handoff file. Everything else passes
 # through to every launch.
 first=()
 rest=()
+native=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     -c|--continue) first+=("$1"); shift ;;
@@ -85,8 +98,58 @@ for stale in "$BASE"/handoff.*.json; do
   if ! kill -0 "$pid" 2>/dev/null; then rm -f "$stale"; fi
 done
 
-pick() { # pick [exclude]
-  node --disable-warning=ExperimentalWarning "$HERE/pick.ts" "$BASE" "${1:-}" "$SWITCH_AT"
+pick() { # pick [exclude] [session id]
+  node --disable-warning=ExperimentalWarning "$HERE/pick.ts" "$BASE" "${1:-}" "$SWITCH_AT" "${2:-}"
+}
+
+# Brings an account's folder in step with the primary's before a launch under it.
+prepare_account() { # prepare_account <name>
+  # Task lists, file history and plans are kept per config dir: every account reads the
+  # primary's, so a session finds them again whichever account it moves to.
+  # The first launch after an upgrade merges each account's own folders, with a progress
+  # line; launchers started at the same moment wait for the one that does it.
+  SHARE_PREFIX="claude-rotate: " sync_shared_all >&2 ||
+    echo "claude-rotate: not every shared folder could be linked; launching anyway" >&2
+  # MCP servers live in each account's own .claude.json: bring the primary login's along.
+  sync_mcp "$1" | sed 's/^/claude-rotate: /' >&2 ||
+    echo "claude-rotate: not every MCP change reached $1; launching anyway" >&2
+}
+
+require_config_dir() { # require_config_dir <name>: sets dir
+  dir="$(config_dir_of "$1")"
+  if [ ! -d "$dir" ]; then
+    echo "claude-rotate: $1 has no config dir at $dir; run quota-accounts add $1" >&2
+    exit 1
+  fi
+}
+
+# Picks the account and becomes claude, with the host's arguments exactly as given. One claude
+# per launch, never a second one: the host sees claude's own output, exit status and signals,
+# and a signal to this PID reaches claude. (A launcher in between dies of it and leaves claude
+# running, while the host resumes the same thread in another.)
+#
+# QUOTA_ROTATE_SDK_PID tells the mod it may end this claude, once idle, when the account runs
+# out; the host then starts the next one, through here, for its next turn. Not when the account
+# was named (--account): the next launch would come back to it. Not for a run whose prompt is
+# in the arguments either: it ends by itself.
+launch_for_host() {
+  local pinned="$account" config_env=() sdk_env=()
+  # Notes past their hour are not read any more (SDK_NEXT_MS in hooks/policy.ts).
+  find "$BASE/sdk-next" -name '*.json' -mmin +60 -delete 2>/dev/null || true
+  # The session's own next account first (the mod notes it when it ends a session), else the emptiest.
+  [ -n "$account" ] || account="$(pick "" "$(resumed_id ${native[@]+"${native[@]}"})" || true)"
+  if [ -z "$account" ]; then
+    echo "claude-rotate: no account to launch under" >&2
+    exit 1
+  fi
+  require_config_dir "$account"
+  prepare_account "$account"
+  if [ "$account" != "default" ]; then config_env=("CLAUDE_CONFIG_DIR=$dir"); fi
+  if [ -z "$pinned" ] && [ "$host_mode" = "stream" ]; then sdk_env=("QUOTA_ROTATE_SDK_PID=$$"); fi
+  echo "claude-rotate: launching as $account for an SDK host" >&2
+  exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_PLUGIN_DIRS -u QUOTA_ROTATE_HANDOFF -u QUOTA_ROTATE_SDK_PID \
+    ${config_env[@]+"${config_env[@]}"} ${load_env[@]+"${load_env[@]}"} ${sdk_env[@]+"${sdk_env[@]}"} \
+    QUOTA_ROTATE_ACCOUNT="$account" "$CLAUDE" ${native[@]+"${native[@]}"} <&3 3<&-
 }
 
 session=""
@@ -117,6 +180,8 @@ if [ -n "$plugin_dirs" ]; then
   load_env=("CLAUDE_CODE_PLUGIN_DIRS=$plugin_dirs")
 fi
 
+if [ -n "$host_mode" ]; then launch_for_host; fi
+
 while :; do
   if [ -z "$account" ]; then
     account="$(pick "" || true)"
@@ -125,20 +190,8 @@ while :; do
       exit 1
     fi
   fi
-  dir="$(config_dir_of "$account")"
-  if [ ! -d "$dir" ]; then
-    echo "claude-rotate: $account has no config dir at $dir; run quota-accounts add $account" >&2
-    exit 1
-  fi
-  # Task lists, file history and plans are kept per config dir: every account reads the
-  # primary's, so a session finds them again whichever account it moves to.
-  # The first launch after an upgrade merges each account's own folders, with a progress
-  # line; launchers started at the same moment wait for the one that does it.
-  SHARE_PREFIX="claude-rotate: " sync_shared_all >&2 ||
-    echo "claude-rotate: not every shared folder could be linked; launching anyway" >&2
-  # MCP servers live in each account's own .claude.json: bring the primary login's along.
-  sync_mcp "$account" | sed 's/^/claude-rotate: /' >&2 ||
-    echo "claude-rotate: not every MCP change reached $account; launching anyway" >&2
+  require_config_dir "$account"
+  prepare_account "$account"
   rm -f "$handoff"
 
   args=()
@@ -164,7 +217,7 @@ while :; do
   config_env=()
   if [ "$account" != "default" ]; then config_env=("CLAUDE_CONFIG_DIR=$dir"); fi
   set +e
-  env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_PLUGIN_DIRS ${config_env[@]+"${config_env[@]}"} ${load_env[@]+"${load_env[@]}"} \
+  env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_PLUGIN_DIRS -u QUOTA_ROTATE_SDK_PID ${config_env[@]+"${config_env[@]}"} ${load_env[@]+"${load_env[@]}"} \
     QUOTA_ROTATE_ACCOUNT="$account" \
     QUOTA_ROTATE_HANDOFF="$handoff" \
     "$CLAUDE" ${args[@]+"${args[@]}"} ${rest[@]+"${rest[@]}"}

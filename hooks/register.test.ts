@@ -5,7 +5,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import type { AccountUsage, Handoff } from '../types'
-import { END_SESSION_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER } from './policy'
+import { END_SESSION_SCRIPT, OWN_PID_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
 const HOME = '/home/u'
@@ -47,6 +47,10 @@ type Host = {
   probed: string[]
   /** What PARENT_PID_SCRIPT prints: the PID of the process that started claude. '1' is the launcher of HANDOFF. */
   parentPid: string
+  /** What OWN_PID_SCRIPT prints: claude's own PID. */
+  ownPid: string
+  /** When set, `$.agent.list()` fails. */
+  agentsFail: boolean
   /** When set, PARENT_PID_SCRIPT exits 1, as with no `ps`. */
   parentPidFails: boolean
   /** True once the mod ran the script that sends SIGTERM to the session. */
@@ -69,6 +73,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     probed: [],
     parentPid: '1',
     parentPidFails: false,
+    ownPid: '77',
+    agentsFail: false,
     isEnded: () => state.runs.some(argv => argv[0] === 'sh' && argv[2] === END_SESSION_SCRIPT),
     handoff: () => {
       const text = state.files.get(HANDOFF)
@@ -117,6 +123,7 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
       if (state.parentPidFails) return { value: { ...ok, exitCode: 1, stderr: 'sh: ps: command not found' } }
       return { value: { ...ok, stdout: `${state.parentPid.padStart(6)}\n` } }
     }
+    if (argv[0] === 'sh' && argv[2] === OWN_PID_SCRIPT) return { value: { ...ok, stdout: `${state.ownPid}\n` } }
     if (argv[1] === 'auth') return { value: { ...ok, stdout: JSON.stringify({ loggedIn: true, email: 'me@example.com', orgId: 'org-work' }) } }
     if (argv[0] === 'env') {
       const account = argv.find(a => a.startsWith('QUOTA_ROTATE_ACCOUNT='))?.slice('QUOTA_ROTATE_ACCOUNT='.length) ?? '?'
@@ -138,7 +145,13 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     return { value: { command: e.name } }
   })
   on('command.list', () => ({ value: [] }))
-  on('agent.list', () => ({ value: state.agents as never }))
+  on('agent.list', () => {
+    if (state.agentsFail) throw new Error('no agent list')
+    return { value: state.agents as never }
+  })
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('classic.PostToolUse', () => ({}) as never)
+  on('prompt.submit', (_, e) => ({ text: e.text }) as never)
   on('ui.toast', (_, e) => {
     state.toasts.push(e.text)
     return { value: undefined }
@@ -382,6 +395,135 @@ describe('a claude that a session runs from its shell', () => {
     expect(h.files.get(HANDOFF)).toBe(PARENTS_FILE)
     expect(h.isEnded()).toBe(false)
     expect(h.logs.some(line => line.includes('launcher not checked (sh: ps: command not found)'))).toBe(true)
+  })
+})
+
+describe('under an SDK host', () => {
+  const NEXT = `${BASE}/sdk-next/sess-1.json`
+  const SDK_ENV = { QUOTA_ROTATE_ACCOUNT: 'work', QUOTA_ROTATE_SDK_PID: '77', CLAUDE_CONFIG_DIR: `${BASE}/work` }
+  const SDK_START = { ...START, isInteractive: false }
+  const noted = (h: Host) => (h.files.has(NEXT) ? (JSON.parse(h.files.get(NEXT)!) as Handoff) : undefined)
+
+  test('at the threshold it notes the next account and ends once the turn is over and quiet', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    expect(h.logs.some(line => line.includes('for an SDK host'))).toBe(true)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(700)
+    expect(h.isEnded()).toBe(false)
+    await clock.advance(100)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', sessionId: 'sess-1', reason: 'threshold' }))
+    expect(h.handoff()).toBeUndefined()
+    expect(h.logs.some(line => line.includes('the next turn resumes the session as personal'))).toBe(true)
+  })
+
+  test('it never ends before its first turn', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.session.measure(measure(99))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+  })
+
+  test('a turn that begins during the wait starts the wait again', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'one', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(600)
+    await $.turn.start({ text: 'two', turnId: 't2' })
+    await clock.advance(100)
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(700)
+    expect(h.isEnded()).toBe(false)
+    await clock.advance(100)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a long answer gets longer to reach the host', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.turn.complete({ ...turnDone('t1'), answer: 'x'.repeat(500_000) })
+    await clock.advance(15_000)
+    expect(h.isEnded()).toBe(false)
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a hard limit waits for agents too, and an agent list that fails counts as busy', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    h.agents = [{ id: 'a1', status: 'running' }]
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    h.agents = []
+    h.agentsFail = true
+    await $.classic.SubagentStop({ stop_hook_active: false, agent_id: 'a1', agent_type: 'x', agent_transcript_path: '' } as never)
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    h.agentsFail = false
+    await $.classic.SubagentStop({ stop_hook_active: false, agent_id: 'a1', agent_type: 'x', agent_transcript_path: '' } as never)
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)?.reason).toBe('rate_limit')
+  })
+
+  test('a task started in a turn that died on the limit is waited for until its notification', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'make', run_in_background: true }, tool_response: { backgroundTaskId: 'b7' }, tool_use_id: 'x' } as never)
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(120_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit({ text: '<task-notification><task-id>b7</task-id><status>completed</status></task-notification>', origin: { kind: 'task-notification' } } as never)
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.turn.complete({ ...turnDone('t2'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a session the host closes meanwhile is not signalled', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
+    await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as never)
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+  })
+
+  test('a claude below the session inherits the variable and is left alone', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.ownPid = '4242'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(99))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    expect(noted(h)).toBeUndefined()
   })
 })
 

@@ -145,6 +145,30 @@ pending switch is waiting for.
   you to `/login` yourself when a switch is due. `/login` keeps the session in place but
   needs a click in the browser.
 
+## Under a program that drives Claude Code
+
+A program built on the Agent SDK starts Claude Code with `--input-format stream-json` and
+talks to it over stdin and stdout. It can use `cr` as its Claude executable. The launcher
+sees the flag and works differently, because only that program can start a session
+properly: it gives each new claude its MCP servers, hooks and permission prompts.
+
+- The launcher picks the account, then **becomes** claude (`exec`) with the arguments
+  exactly as given. There is one process, one launch and no handoff loop. Exit status,
+  signals, stdin and stdout are claude's own; the launcher writes to stderr only.
+- When the account runs out, the mod waits until nothing runs: no turn, no agent and no
+  background task, after a hard limit too. It then sends the host one `ui_log` line and
+  ends the process (exit status 143). It sends no prompt of its own.
+- The host starts claude again for its next turn, with its own `--resume`. The launcher
+  puts that session on the account the mod noted for it
+  (`~/.claude-accounts/sdk-next/<session>.json`, valid for one hour), else on the emptiest.
+- A turn that hit the limit stays failed, with its reset time. The host or the person
+  decides whether to send it again.
+- With `--account`, or when only the output is stream-json, the mod never ends the session.
+
+The host must treat an exit between turns as normal and resume the session. A prompt that
+it sends in the moment claude ends fails with the exit; it has to be sent again. A task
+that a tool started without giving its id is waited for until a turn ends normally.
+
 ## Accounts on disk
 
 ```
@@ -154,6 +178,7 @@ pending switch is waiting for.
   mcp-sync/<name>.json   the MCP server and switch names that account got from default
   plugin-root            where the plugin lives right now, for the shims
   handoff.<pid>.json     one per running launcher, only during a handoff
+  sdk-next/<id>.json     the next account of a session that an SDK host resumes
   <name>/                a CLAUDE_CONFIG_DIR per extra account
   <name>/.claude.json    that account's login state and MCP servers (Claude Code's file)
 ```

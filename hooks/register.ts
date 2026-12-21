@@ -10,6 +10,10 @@
 // `/exit` through the command API cannot do this: with a background task running
 // it opens a confirmation nobody answers. The launcher sees the exit, reads the
 // file and relaunches under the next account with `--resume`.
+//
+// Under a program that drives claude over stream-json (the Agent SDK) nothing relaunches
+// here: claude ends itself once nothing at all runs in it, and the host's next turn starts
+// a new claude through the launcher, with the host's own resume, MCP and permission setup.
 import { atom, read, update } from 'claude-code'
 import type { AgentStatus, EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
@@ -23,12 +27,15 @@ import {
   clampThreshold,
   colorOf,
   endSessionArgv,
+  endedTaskIds,
   formatAge,
   formatReset,
   hasReading,
   isInstalled,
+  isSdkSession,
   isStale,
   matchAccount,
+  ownPidArgv,
   ownsHandoff,
   parentPidArgv,
   pickNext,
@@ -38,9 +45,12 @@ import {
   PROBE_RETRY_MS,
   PROBE_TIMEOUT_MS,
   rankCandidates,
+  sdkEndDelayMs,
+  sdkNextPath,
   SHIM_MARKER,
   SHIMS,
   shimScript,
+  startedTaskId,
   windowLabel,
 } from './policy'
 
@@ -64,6 +74,8 @@ type Identity = {
   home: string
   baseDir: string
   handoffPath: string | undefined
+  /** An SDK host started this claude through the launcher, and starts the next one too. */
+  isSdk: boolean
   switchAt: number
   claudeBin: string
   /** A headless probe run: record only, never probe, switch or draw. */
@@ -87,6 +99,7 @@ let identity: Identity = {
   home: '',
   baseDir: '',
   handoffPath: undefined,
+  isSdk: false,
   switchAt: 95,
   claudeBin: 'claude',
   isProbe: false,
@@ -107,6 +120,16 @@ const probeFailed = new Set<string>()
 const turns = new Set<string>()
 /** The background tasks the last `Stop` reported. */
 let backgroundTasks: BackgroundTask[] = []
+/** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none, so an SDK session keeps its own count. */
+let startedTasks: string[] = []
+/** Whether a main turn ended in this process: an SDK session never ends itself before its first. */
+let hasFinishedTurn = false
+/** Counts main turns begun: an SDK session's end, scheduled at one count, is off once another turn began. */
+let turnCount = 0
+/** The turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
+let endingAt: number | undefined
+/** What the last main turn answered: its length sets how long an SDK session waits before it ends. */
+let lastAnswer = ''
 
 function parseJson<T>(text: string): T | undefined {
   try {
@@ -306,8 +329,20 @@ async function ownHandoffPath($: EngineInterface, offered: string | undefined): 
   }
 }
 
+/** True when an SDK host started this very claude through the launcher; a claude below it only inherits the variable. */
+async function isOwnSdkSession($: EngineInterface, offered: string | undefined): Promise<boolean> {
+  if (offered === undefined || offered === '') return false
+  try {
+    const ran = await $.process.run(ownPidArgv(), { timeoutMs: 5_000 })
+    return ran.exitCode === 0 && isSdkSession(offered, ran.stdout)
+  } catch {
+    return false
+  }
+}
+
 async function writeHandoff($: EngineInterface, to: string, reason: Handoff['reason']): Promise<boolean> {
-  if (identity.handoffPath === undefined) return false
+  const path = identity.isSdk ? sdkNextPath(identity.baseDir, await $.session.id()) : identity.handoffPath
+  if (path === undefined) return false
   const handoff: Handoff = {
     version: 1,
     from: identity.me,
@@ -317,7 +352,7 @@ async function writeHandoff($: EngineInterface, to: string, reason: Handoff['rea
     reason,
     at: new Date(await $.clock.now()).toISOString(),
   }
-  await $.fs.write(identity.handoffPath, JSON.stringify(handoff, null, 2) + '\n')
+  await $.fs.write(path, JSON.stringify(handoff, null, 2) + '\n')
   return true
 }
 
@@ -330,6 +365,7 @@ async function dropHandoff($: EngineInterface): Promise<void> {
 /** What the session is in the middle of, or undefined when it is idle. */
 async function busyWith($: EngineInterface, isForced: boolean): Promise<string | undefined> {
   if (turns.size > 0) return 'this turn'
+  if (identity.isSdk) return sdkBusyWith($)
   // A forced switch (rate limit, or asked for) waits for the turn alone: agents on this account are blocked too.
   if (isForced) return undefined
   let agents = 0
@@ -344,6 +380,24 @@ async function busyWith($: EngineInterface, isForced: boolean): Promise<string |
   return undefined
 }
 
+/**
+ * As busyWith, for an SDK session, where ending the process ends everything in it and the host cannot
+ * bring it back: every agent and background task is waited for, whatever the reason for the switch,
+ * and what cannot be read counts as running.
+ */
+async function sdkBusyWith($: EngineInterface): Promise<string | undefined> {
+  if (!hasFinishedTurn) return 'the first turn'
+  try {
+    const agents = (await $.agent.list()).filter(agent => BUSY_AGENT.has(agent.status)).length
+    if (agents > 0) return agents === 1 ? 'the running agent' : `${agents} running agents`
+  } catch {
+    return 'an agent check'
+  }
+  const tasks = startedTasks.length + backgroundTasks.filter(task => task.status === 'running' || task.status === 'pending').length
+  if (tasks > 0) return tasks === 1 ? 'the background task' : `${tasks} background tasks`
+  return undefined
+}
+
 function giveUpSwitch($: EngineInterface, text: string): void {
   isSwitching = false
   pending = undefined
@@ -354,22 +408,29 @@ function giveUpSwitch($: EngineInterface, text: string): void {
 /** Ends this process with SIGTERM; the launcher takes over. Still alive after the grace period, the switch is handed back. */
 async function endSession($: EngineInterface, to: string): Promise<void> {
   try {
+    if (identity.isSdk) {
+      endingAt = undefined
+      // The host can have closed the session, or sent the next prompt, since the switch was scheduled.
+      if (pending === undefined) return
+      if ((await busyWith($, false)) !== undefined) return
+      $.ui.log(`${identity.me} is out of quota: this process ends, and the next turn resumes the session as ${to}`)
+    }
     // The file names the session that ends. A claude with an older copy of this mod, run from a
     // session's shell, can have written its own id there since switchTo did.
     if (pending !== undefined) await writeHandoff($, to, pending.reason)
     const ran = await $.process.run(endSessionArgv(), { timeoutMs: 5_000 })
     if (ran.exitCode !== 0) {
       $.ui.log(`could not end the session: ${(ran.stderr || ran.stdout).trim().slice(0, 200)}`)
-      giveUpSwitch($, `type /exit to switch to ${to}`)
+      giveUpSwitch($, identity.isSdk ? `could not end this process: the session stays on ${identity.me}` : `type /exit to switch to ${to}`)
       return
     }
   } catch (error) {
     $.ui.log(`could not end the session: ${String(error).slice(0, 200)}`)
-    giveUpSwitch($, `type /exit to switch to ${to}`)
+    giveUpSwitch($, identity.isSdk ? `could not end this process: the session stays on ${identity.me}` : `type /exit to switch to ${to}`)
     return
   }
   $.clock.after(EXIT_GRACE_MS, () => {
-    if (isSwitching) giveUpSwitch($, `the session did not end; type /exit to switch to ${to}`)
+    if (isSwitching) giveUpSwitch($, identity.isSdk ? `this process did not end: the session stays on ${identity.me}` : `the session did not end; type /exit to switch to ${to}`)
   })
 }
 
@@ -387,6 +448,16 @@ async function attemptSwitch($: EngineInterface): Promise<void> {
     return
   }
   const { to } = pending
+  if (identity.isSdk) {
+    const scheduledAt = turnCount
+    if (endingAt === scheduledAt) return
+    endingAt = scheduledAt
+    $.clock.after(sdkEndDelayMs(lastAnswer, EXIT_DELAY_MS), () => {
+      // A turn began meanwhile: its own end schedules the next try, a full delay after its result.
+      if (turnCount === scheduledAt) void endSession($, to)
+    })
+    return
+  }
   $.ui.status(`switching to ${to}…`)
   $.ui.toast(`switching to ${to}: this session resumes there`, { timeoutMs: 8_000 })
   $.clock.after(EXIT_DELAY_MS, () => {
@@ -491,9 +562,12 @@ export const register: Register = (on, options) => {
     const home = (await $.env.get('HOME')) ?? ''
     const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
     const isProbe = (await $.env.get('QUOTA_ROTATE_PROBE')) === '1'
+    const isSdk = !isProbe && (await isOwnSdkSession($, await $.env.get('QUOTA_ROTATE_SDK_PID')))
     const launcher = isProbe
       ? { path: undefined, note: 'probe run' }
-      : await ownHandoffPath($, await $.env.get('QUOTA_ROTATE_HANDOFF'))
+      : isSdk
+        ? { path: undefined, note: 'under claude-rotate for an SDK host' }
+        : await ownHandoffPath($, await $.env.get('QUOTA_ROTATE_HANDOFF'))
     launcherNote = launcher.note
     identity = {
       ...identity,
@@ -501,6 +575,7 @@ export const register: Register = (on, options) => {
       home,
       baseDir: `${home}/${BASE_DIR_NAME}`,
       handoffPath: launcher.path,
+      isSdk,
       me: accountNameOf({ account: await $.env.get('QUOTA_ROTATE_ACCOUNT'), configDir, home }),
       claudeBin: (await $.env.get('CLAUDE_BIN')) ?? 'claude',
       isProbe,
@@ -510,6 +585,12 @@ export const register: Register = (on, options) => {
     isSwitching = false
     pending = undefined
     turns.clear()
+    backgroundTasks = []
+    startedTasks = []
+    hasFinishedTurn = false
+    turnCount = 0
+    endingAt = undefined
+    lastAnswer = ''
     await loadRegistry($)
     await refreshSnapshot($)
     await identify($)
@@ -588,7 +669,7 @@ export const register: Register = (on, options) => {
     if (to === identity.me) return { text: `This session already runs as ${to}.` }
     if (wanted && !(wanted in accounts) && !(wanted in snap)) return { text: `Unknown account ${wanted}.` }
     await switchTo($, to, 'manual')
-    return { text: identity.handoffPath ? `Switching to ${to}.` : `Not under claude-rotate: run /login and pick ${to}.` }
+    return { text: identity.isSdk ? `This session goes on as ${to} at its next turn.` : identity.handoffPath ? `Switching to ${to}.` : `Not under claude-rotate: run /login and pick ${to}.` }
   })
 
   on('command.run', { command: 'quota-probe' }, async ($, e) => {
@@ -605,6 +686,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', ($, e, next) => {
     turns.add(e.turnId)
+    turnCount += 1
     return next(e)
   })
 
@@ -612,6 +694,10 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // A subagent's run raises no turn.start and completes under its own id, so this is a no-op for it.
     turns.delete(e.turnId)
+    if (e.agentId === undefined) {
+      hasFinishedTurn = true
+      lastAnswer = e.answer
+    }
     if (e.agentId === undefined) await attemptSwitch($)
     return result
   })
@@ -622,7 +708,32 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('session.end', ($, e, next) => {
+    // Already ending (the host closed it): a signal now would turn a clean exit into a failed one.
+    if (identity.isSdk) {
+      pending = undefined
+      isSwitching = false
+    }
+    return next(e)
+  })
+
+  on('classic.PostToolUse', ($, e, next) => {
+    const id = identity.isSdk ? startedTaskId(e.tool_name, e.tool_input, e.tool_response) : undefined
+    if (id !== undefined) startedTasks.push(id)
+    return next(e)
+  })
+
+  on('prompt.submit', ($, e, next) => {
+    if (identity.isSdk && e.origin.kind === 'task-notification') {
+      const ended = endedTaskIds(e.text)
+      startedTasks = startedTasks.filter(id => !ended.includes(id))
+      backgroundTasks = backgroundTasks.filter(task => !ended.includes(task.id))
+    }
+    return next(e)
+  })
+
   on('classic.Stop', async ($, e, next) => {
+    startedTasks = []
     backgroundTasks = (e.background_tasks ?? []).map(task => ({
       id: task.id,
       type: task.type,

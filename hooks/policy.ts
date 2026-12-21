@@ -1,7 +1,7 @@
 // Pure decisions: which account has headroom, how a reading ages, how a row is drawn,
 // what the mod runs on the host. Nothing here touches `$`, so `claude plugin test`
 // checks it without a session.
-import type { AccountUsage, RegistryAccount, Snapshot, UsageWindow } from '../types'
+import type { AccountUsage, Handoff, RegistryAccount, Snapshot, UsageWindow } from '../types'
 
 export const PLUGIN_NAME = 'quota-rotate'
 export const BASE_DIR_NAME = '.claude-accounts'
@@ -157,6 +157,7 @@ export function probeVerdict(
 export const PROBE_UNSET_VARS = [
   'CLAUDE_CONFIG_DIR',
   'QUOTA_ROTATE_HANDOFF',
+  'QUOTA_ROTATE_SDK_PID',
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_API_KEY',
   'CLAUDE_CODE_PLUGIN_DIRS',
@@ -244,6 +245,74 @@ export function ownsHandoff(path: string, parentPid: string): boolean {
   const launcher = handoffLauncherPid(path)
   const parent = /^\s*(\d+)\s*$/.exec(parentPid)
   return launcher !== undefined && parent !== null && Number(parent[1]) === launcher
+}
+
+/**
+ * Prints the PID of the Claude Code process this mod runs in. For a program that drives claude over
+ * stream-json, claude-rotate becomes claude (`exec`) and passes its PID in QUOTA_ROTATE_SDK_PID. A
+ * claude started under that session inherits the variable, but has a PID of its own.
+ */
+export const OWN_PID_SCRIPT = 'echo "$PPID"'
+
+export function ownPidArgv(): string[] {
+  return ['sh', '-c', OWN_PID_SCRIPT]
+}
+
+/** True when `offered` (QUOTA_ROTATE_SDK_PID) names this very claude; `ownPid` is OWN_PID_SCRIPT's output. */
+export function isSdkSession(offered: string, ownPid: string): boolean {
+  return /^\d+$/.test(offered) && offered === ownPid.trim()
+}
+
+/** How long the account noted for an SDK session counts: as long as a reading is trusted for a switch. */
+export const SDK_NEXT_MS = 3_600_000
+
+/**
+ * Where the mod notes the account an SDK session goes on under, for the launch in which its host
+ * resumes it. The readings alone can name the full account again: a limit can stop an account whose
+ * windows still show headroom. Undefined for anything but a plain session id.
+ */
+export function sdkNextPath(baseDir: string, sessionId: string): string | undefined {
+  return /^[0-9A-Za-z-]+$/.test(sessionId) ? `${baseDir}/sdk-next/${sessionId}.json` : undefined
+}
+
+/** True while that note still holds: recent, for this session, and its account is enabled and below the threshold. */
+export function isUsableNext(
+  next: Handoff,
+  sessionId: string,
+  registry: Record<string, RegistryAccount>,
+  snapshot: Snapshot,
+  nowMs: number,
+  switchAt: number,
+): boolean {
+  const age = nowMs - Date.parse(next.at)
+  if (next.version !== 1 || next.sessionId !== sessionId || !(age >= 0 && age < SDK_NEXT_MS)) return false
+  const account = registry[next.to]
+  return account !== undefined && account.enabled !== false && bindingPercent(snapshot[next.to], nowMs) < switchAt
+}
+
+/**
+ * How long an SDK session stays idle before it ends. Claude Code does not wait for a slow reader when
+ * it is signalled, so a long result still in the pipe would be cut off: the wait grows with the
+ * answer. The stream carries it up to three times (deltas, message, result), and the pace of 100
+ * characters a millisecond is far below what a host reads.
+ */
+export function sdkEndDelayMs(answer: string, baseMs: number): number {
+  return baseMs + Math.ceil((3 * answer.length) / 100)
+}
+
+/** The id of the background task a tool call left running, `''` when it started one without naming it, else undefined. */
+export function startedTaskId(toolName: string, input: unknown, response: unknown): string | undefined {
+  const id = (response as { backgroundTaskId?: unknown } | null | undefined)?.backgroundTaskId
+  if (typeof id === 'string' && id !== '') return id
+  const isBackground = (input as { run_in_background?: unknown } | null | undefined)?.run_in_background === true
+  // Agents are left out: $.agent.list() reports them.
+  return (isBackground && toolName !== 'Agent') || toolName === 'Monitor' || toolName === 'Workflow' ? '' : undefined
+}
+
+/** The task ids a background-task notification reports as ended. */
+export function endedTaskIds(notification: string): string[] {
+  if (!/<status>\s*(completed|failed|killed|stopped)\s*<\/status>/.test(notification)) return []
+  return [...notification.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)].map(match => match[1]!)
 }
 
 /** True when `~/.claude/plugins/installed_plugins.json` (its text) records this mod under any marketplace. */
