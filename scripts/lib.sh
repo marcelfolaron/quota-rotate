@@ -289,6 +289,13 @@ share_status_end() {
   printf '\r\033[K' >&2
 }
 
+# Makes the lock directory, or fails when it is there. By node, not by mkdir: the mkdir of
+# Ubuntu 26.04 (the Rust coreutils) can tell two callers at the same moment that each of
+# them made it, and then both merge.
+share_try_lock() { # share_try_lock <dir>
+  node -e 'try { require("fs").mkdirSync(process.argv[1]) } catch { process.exit(1) }' "$1"
+}
+
 # Two launchers must not merge the same folder at once, and a terminal that reopens its
 # tabs starts several together. An empty directory is the lock. Whoever holds it touches
 # it as it works, so one left behind by a launcher that was killed is taken over once it
@@ -296,7 +303,7 @@ share_status_end() {
 # written at all.
 share_lock() {
   local lock="$BASE/.share.lock" waited=0 tries=0
-  until mkdir "$lock" 2>/dev/null; do
+  until share_try_lock "$lock"; do
     if [ ! -d "$lock" ]; then
       tries=$((tries + 1))
       if [ "$tries" -ge 5 ]; then share_status_end; return 1; fi

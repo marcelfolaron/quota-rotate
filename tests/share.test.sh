@@ -153,4 +153,16 @@ assert_eq "" "$(readlink "$BASE/work"/file-history.before-share-* 2>/dev/null ||
 assert_eq 1 "$(cat "$WORLD/a.out" "$WORLD/b.out" | grep -c 'merged its own file-history')" "merges reported" &&
 assert_eq "$HOME/.claude/file-history" "$(readlink "$BASE/work/file-history")" "file-history symlink" && ok
 
+begin "of callers that race for the lock, one gets it"
+world
+won=""
+for round in $(seq 1 15); do
+  for n in 1 2 3 4; do
+    ( HERE="$REPO/scripts"; . "$REPO/scripts/lib.sh"; share_try_lock "$WORLD/lock.$round" && echo x >>"$WORLD/won.$round" ) &
+  done
+  wait
+  won="$won$(grep -c x "$WORLD/won.$round")"
+done
+assert_eq "111111111111111" "$won" "winners per round" && ok
+
 finish
