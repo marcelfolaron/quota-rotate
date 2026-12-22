@@ -230,7 +230,14 @@ assert_eq "ARGV: [--resume] [sid-1] [--model] [opus]" "$(relaunched "do it" --mo
 assert_eq "ARGV: [--resume] [sid-1] [--model] [opus] [--verbose]" "$(relaunched --model opus --verbose "do it")" "after a flag without a value" &&
 assert_eq "ARGV: [--resume] [sid-1] [--model=opus]" "$(relaunched --model=opus "do it")" "after --flag=value" &&
 assert_eq "ARGV: [--resume] [sid-1] [--add-dir] [/a] [/b] [--ide]" "$(relaunched --add-dir /a /b --ide "do it")" "after a list" &&
-assert_eq "ARGV: [--resume] [sid-1] [--ide]" "$(relaunched --ide -- "do it")" "after --" && ok
+assert_eq "ARGV: [--resume] [sid-1] [--ide]" "$(relaunched --ide -- "do it")" "after --" &&
+assert_eq "ARGV: [--resume] [sid-1] [--append-system-prompt] [- be brief]" "$(relaunched --append-system-prompt "- be brief" "do it")" "after a value with a dash" &&
+assert_eq "ARGV: [--resume] [sid-1] [-nfoo]" "$(relaunched -nfoo "do it")" "after an attached value" && ok
+
+begin "a -p that is a flag's value does not make a single run: the session still hands off"
+relaunched --append-system-prompt -p >/dev/null
+# launch_n hides lines with -p (they are probes there): read the log itself.
+assert_eq "ARGV: [--resume] [sid-1] [--append-system-prompt] [-p]" "$(grep '^ARGV:' "$LOG" | tail -n 1)" "argv" && ok
 
 begin "a flag the launcher does not know keeps the word after it"
 assert_eq "ARGV: [--resume] [sid-1] [--new-flag] [value] [--ide]" "$(relaunched --new-flag value --ide)" "argv" && ok
@@ -247,13 +254,21 @@ assert_eq "ARGV: [--model] [opus] [do it]" "$(launch_n 1)" "first" &&
 assert_eq "ARGV: [--resume] [sid-1] [$RESUME_TEXT] [--model] [opus]" "$(launch_n 2)" "second" && ok
 
 begin "a -p run is launched once, with its stdin, and offers the mod no handoff"
-for flag in -p --print -cp; do
+for flag in -p --print -cp -pc; do
   world; register default 90; register work 40
   scenario "exit 0"
   printf 'piped' | bash "$ROTATE" --model opus "$flag" "do it" 2>/dev/null
   assert_eq 1 "$(grep -c '^ARGV: .*do it' "$LOG")" "$flag launches" &&
   assert_contains "$(grep -A1 '^ARGV: .*do it' "$LOG")" "QUOTA_ROTATE_ACCOUNT=work QUOTA_ROTATE_HANDOFF=<unset>" || break
 done && ok
+
+begin "a -p run reads the launcher's stdin, prints only its own answer and keeps its exit status; a closed stdin is no error"
+world; register default 5; register work 90
+printf '#!/usr/bin/env bash\necho "got:$(cat)"; exit 7\n' >"$FAKE/claude"
+out="$(printf 'piped' | bash "$ROTATE" --account default -p 2>/dev/null)"; status=$?
+assert_eq "got:piped 7" "$out $status" "piped" &&
+out="$(bash "$ROTATE" --account default -p x <&- 2>/dev/null)"; status=$?
+assert_eq "got: 7" "$out $status" "closed" && ok
 
 begin "a first launch that resumes by id (-r <id>) is named"
 world; register default 5

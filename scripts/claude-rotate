@@ -48,7 +48,8 @@ fi
 host_mode="$(single_launch_mode "$@")"
 if [ -n "$host_mode" ]; then
   # A host writes to stdin at once, and -p reads its prompt there. Nothing the launcher runs before claude may read it.
-  exec 3<&0 </dev/null
+  if (exec 3<&0) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
+  exec </dev/null
 fi
 
 # A resume flag from the command line applies to the first launch only; after a
@@ -169,7 +170,7 @@ if [ -z "$account" ] && [ "${QUOTA_ROTATE_NO_PROBE:-0}" != "1" ]; then
     console.log(Object.entries(r.accounts).filter(([n,a])=>a.enabled!==false && !have.has(n)).map(([n])=>n).join(" "))' "$BASE")"
   for name in $unknown; do
     echo "claude-rotate: no reading for $name yet, probing…" >&2
-    probe_account "$name" || echo "claude-rotate: probe of $name failed (not logged in?)" >&2
+    probe_account "$name" </dev/null || echo "claude-rotate: probe of $name failed (not logged in?)" >&2
   done
 fi
 

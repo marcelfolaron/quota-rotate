@@ -79,19 +79,25 @@ keeps_own_remote_control() { # keeps_own_remote_control <arg>...
 }
 
 # What a claude flag does with the words after it. "none": it takes no value, so a word after it
-# is the prompt. "many": it takes every word up to the next flag. Anything else is "one", a flag
-# this list does not know too: taking a prompt for its value repeats the prompt after a handoff,
-# taking its value for the prompt would break the relaunch. From `claude --help` (2.1.354).
+# is the prompt. "one": it takes the next word, one that starts with a dash too. "many": it takes
+# every word up to the next flag. "maybe": it takes the next word unless that is a flag. A flag
+# this list does not know is a "maybe": taking a prompt for its value repeats the prompt after a
+# handoff, taking its value for the prompt would break the relaunch. From `claude --help` (2.1.354).
 flag_takes() { # flag_takes <flag>
   case "$1" in
-    --*=*) echo none ;;
+    --*=* | -[dnrw]?*) echo none ;; # the value is attached
     --add-dir | --allowedTools | --allowed-tools | --betas | --disallowedTools | --disallowed-tools | --file | --mcp-config | --tools) echo many ;;
     -c | --continue | -p | --print | -cp | -pc | -h | --help | -v | --version | --verbose | --bare | --brief | --bg | --background | \
       --allow-account-switch | --allow-dangerously-skip-permissions | --dangerously-skip-permissions | --ax-screen-reader | \
       --chrome | --no-chrome | --desktop | --disable-slash-commands | --exclude-dynamic-system-prompt-sections | --fork-session | \
       --forward-subagent-text | --ide | --include-hook-events | --include-partial-messages | --no-session-persistence | \
-      --replay-user-messages | --restricted | --safe-mode | --strict-mcp-config | --tmux) echo none ;;
-    *) echo one ;;
+      --replay-user-messages | --restricted | --safe-mode | --strict-mcp-config | --tmux | --init | --init-only | --maintenance) echo none ;;
+    --agent | --agents | --append-system-prompt | --append-system-prompt-file | --autocompact | --debug-file | --effort | \
+      --environment | --fallback-model | --input-format | --json-schema | --max-budget-usd | --max-turns | --model | -n | --name | \
+      --output-format | --permission-mode | --permission-prompts | --permission-prompt-tool | --plugin-dir | --plugin-url | \
+      --remote-control-session-name-prefix | --session-id | --setting-sources | --settings | --system-prompt | \
+      --system-prompt-file | --system-prompt-snapshot) echo one ;;
+    *) echo maybe ;;
   esac
 }
 
@@ -112,7 +118,7 @@ relaunch_args() { # relaunch_args <arg>...
     local takes; takes="$(flag_takes "$1")"
     RELAUNCH+=("$1"); shift
     while [ "$takes" != "none" ] && [ $# -gt 0 ]; do
-      case "$1" in -?*) break ;; esac
+      case "$takes$1" in many-?* | maybe-?*) break ;; esac
       RELAUNCH+=("$1"); shift
       [ "$takes" = "many" ] || break
     done
@@ -125,18 +131,23 @@ relaunch_args() { # relaunch_args <arg>...
 # stream-json output alone). Prints nothing for any other launch. Arguments after `--` are
 # text, not flags.
 single_launch_mode() { # single_launch_mode <arg>...
-  local mode="" prev="" a
-  for a in "$@"; do
-    [ "$a" = "--" ] && break
-    case "$prev$a" in
-      "--input-format stream-json") mode="stream" ;;
-      "--output-format stream-json") mode="${mode:-output}" ;;
-    esac
-    case "$a" in
+  local mode="" flag
+  while [ $# -gt 0 ]; do
+    [ "$1" = "--" ] && break
+    flag="$1"; shift
+    case "$flag" in
       --input-format=stream-json) mode="stream" ;;
-      --output-format=stream-json | -p | --print | -cp | -pc) mode="${mode:-output}" ;;
+      --output-format=stream-json | --print | -p* | -cp*) mode="${mode:-output}" ;;
+      -*)
+        # The next word is this flag's value, whatever it looks like.
+        if [ "$(flag_takes "$flag")" = "one" ] && [ $# -gt 0 ]; then
+          case "$flag $1" in
+            "--input-format stream-json") mode="stream" ;;
+            "--output-format stream-json") mode="${mode:-output}" ;;
+          esac
+          shift
+        fi ;;
     esac
-    case "$a" in --input-format | --output-format) prev="$a " ;; *) prev="" ;; esac
   done
   printf '%s' "$mode"
 }
