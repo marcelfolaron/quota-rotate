@@ -118,7 +118,13 @@ pending switch is waiting for.
   `/exit` command is not used: with a background task running it opens a confirmation
   that nobody is there to answer.
 - After a rate-limit handoff the relaunch sends one prompt asking Claude to continue; a
-  threshold handoff resumes idle.
+  threshold handoff resumes idle. Your own flags go along. The prompt of the first launch
+  (`cr "fix the tests"`), `--session-id` and `--fork-session` do not: the session already
+  has them. (Before 0.5.0 the prompt was sent a second time.)
+- A run that prints its answer and ends (`cr -p "…"`, or `cr "…"` with its output piped)
+  never hands off. It starts on the account with the most headroom; at a hard limit it fails
+  with Claude Code's own message. (Before 0.5.0 a run that ended above the threshold ran
+  again on the next account.)
 - The handoff file belongs to the claude the launcher started. Every `claude` started
   under a session inherits the launcher's variables, a `claude -p` the session runs from
   its Bash tool included. The mod uses the file only when the launcher that named it
@@ -163,7 +169,7 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
   (`~/.claude-accounts/sdk-next/<session>.json`, valid for one hour), else on the emptiest.
 - A turn that hit the limit stays failed, with its reset time. The host or the person
   decides whether to send it again.
-- With `--account`, or when only the output is stream-json, the mod never ends the session.
+- With `--account`, or when only the output is stream-json or `-p` is given, the mod never ends the session.
 
 The host must treat an exit between turns as normal and resume the session. A prompt that
 it sends in the moment claude ends fails with the exit; it has to be sent again. A

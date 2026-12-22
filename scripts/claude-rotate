@@ -43,16 +43,17 @@ fi
 
 # A host that speaks stream-json has claude's stdin and stdout, and tells each claude it starts
 # about its MCP servers, hooks and permission prompts. A second claude behind the same pipes
-# would know none of that, so there is no handoff loop for it: see launch_for_host.
-host_mode="$(sdk_host_mode "$@")"
+# would know none of that, so there is no handoff loop for it: see launch_once. Nor for a -p
+# run: it ends by itself, and a relaunch would run its prompt a second time.
+host_mode="$(single_launch_mode "$@")"
 if [ -n "$host_mode" ]; then
-  # The host writes to stdin at once. Nothing the launcher runs before claude may read it.
+  # A host writes to stdin at once, and -p reads its prompt there. Nothing the launcher runs before claude may read it.
   exec 3<&0 </dev/null
 fi
 
 # A resume flag from the command line applies to the first launch only; after a
-# handoff the session id comes from the handoff file. Everything else passes
-# through to every launch.
+# handoff the session id comes from the handoff file. The prompt too is for
+# the first launch only, see relaunch_args. Everything else passes through to every launch.
 first=()
 rest=()
 native=("$@")
@@ -123,7 +124,7 @@ require_config_dir() { # require_config_dir <name>: sets dir
   fi
 }
 
-# Picks the account and becomes claude, with the host's arguments exactly as given. One claude
+# Picks the account and becomes claude, with the arguments exactly as given. One claude
 # per launch, never a second one: the host sees claude's own output, exit status and signals,
 # and a signal to this PID reaches claude. (A launcher in between dies of it and leaves claude
 # running, while the host resumes the same thread in another.)
@@ -132,7 +133,7 @@ require_config_dir() { # require_config_dir <name>: sets dir
 # out; the host then starts the next one, through here, for its next turn. Not when the account
 # was named (--account): the next launch would come back to it. Not for a run whose prompt is
 # in the arguments either: it ends by itself.
-launch_for_host() {
+launch_once() {
   local pinned="$account" config_env=() sdk_env=()
   # Notes past their hour are not read any more (SDK_NEXT_MS in hooks/policy.ts).
   find "$BASE/sdk-next" -name '*.json' -mmin +60 -delete 2>/dev/null || true
@@ -146,7 +147,7 @@ launch_for_host() {
   prepare_account "$account"
   if [ "$account" != "default" ]; then config_env=("CLAUDE_CONFIG_DIR=$dir"); fi
   if [ -z "$pinned" ] && [ "$host_mode" = "stream" ]; then sdk_env=("QUOTA_ROTATE_SDK_PID=$$"); fi
-  echo "claude-rotate: launching as $account for an SDK host" >&2
+  echo "claude-rotate: launching as $account$([ "$host_mode" != "stream" ] || echo " for an SDK host")" >&2
   exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_PLUGIN_DIRS -u QUOTA_ROTATE_HANDOFF -u QUOTA_ROTATE_SDK_PID \
     ${config_env[@]+"${config_env[@]}"} ${load_env[@]+"${load_env[@]}"} ${sdk_env[@]+"${sdk_env[@]}"} \
     QUOTA_ROTATE_ACCOUNT="$account" "$CLAUDE" ${native[@]+"${native[@]}"} <&3 3<&-
@@ -180,7 +181,7 @@ if [ -n "$plugin_dirs" ]; then
   load_env=("CLAUDE_CODE_PLUGIN_DIRS=$plugin_dirs")
 fi
 
-if [ -n "$host_mode" ]; then launch_for_host; fi
+if [ -n "$host_mode" ]; then launch_once; fi
 
 while :; do
   if [ -z "$account" ]; then
@@ -238,5 +239,7 @@ while :; do
   echo "claude-rotate: handoff $account -> $to ($reason)" >&2
   account="$to"
   session="$sid"
+  relaunch_args ${rest[@]+"${rest[@]}"}
+  rest=(${RELAUNCH[@]+"${RELAUNCH[@]}"})
   if [ "$reason" = "rate_limit" ]; then prompt="$RESUME_PROMPT"; else prompt=""; fi
 done

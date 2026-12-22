@@ -574,6 +574,12 @@ export const register: Register = (on, options) => {
       : isSdk
         ? { path: undefined, note: 'under claude-rotate for an SDK host' }
         : await ownHandoffPath($, await $.env.get('QUOTA_ROTATE_HANDOFF'))
+    if (launcher.path !== undefined && !e.isInteractive) {
+      // It answers its prompt and ends by itself (its output is no terminal, or -p). A handoff
+      // would make the launcher run it a second time.
+      launcher.path = undefined
+      launcher.note = 'a single run under claude-rotate: it does not switch'
+    }
     launcherNote = launcher.note
     identity = {
       ...identity,

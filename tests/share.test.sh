@@ -145,7 +145,7 @@ echo work >"$BASE/work/tasks/list-1/1.json"
 bash "$ACCOUNTS" sync-shared work >"$WORLD/a.out" 2>&1 & a=$!
 bash "$ACCOUNTS" sync-shared work >"$WORLD/b.out" 2>&1 & b=$!
 wait "$a"; sa=$?; wait "$b"; sb=$?
-assert_eq "0 0" "$sa $sb" "exit statuses" &&
+assert_eq "0 0" "$sa $sb" "exit statuses ($(cat "$WORLD/a.out" "$WORLD/b.out"))" &&
 assert_eq 300 "$(ls "$HOME/.claude/file-history/sid-1" | wc -l | tr -d ' ')" "files in the primary" &&
 assert_eq 1 "$(ls -d "$BASE/work"/file-history.before-share-* | wc -l | tr -d ' ')" "kept file-history folders" &&
 assert_eq 1 "$(ls -d "$BASE/work"/tasks.before-share-* | wc -l | tr -d ' ')" "kept tasks folders" &&

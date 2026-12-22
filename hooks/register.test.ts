@@ -401,6 +401,21 @@ describe('a claude that a session runs from its shell', () => {
   })
 })
 
+describe('a run that prints its answer and ends', () => {
+  test('never hands off, though the launcher started it: its prompt would run twice', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start({ ...START, isInteractive: false })
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(99))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(5_000)
+    expect(h.files.has(HANDOFF)).toBe(false)
+    expect(h.isEnded()).toBe(false)
+    expect(h.files.has(`${BASE}/usage/work.json`)).toBe(true)
+  })
+})
+
 describe('under an SDK host', () => {
   const NEXT = `${BASE}/sdk-next/sess-1.json`
   const SDK_ENV = { QUOTA_ROTATE_ACCOUNT: 'work', QUOTA_ROTATE_SDK_PID: '77', CLAUDE_CONFIG_DIR: `${BASE}/work` }

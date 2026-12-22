@@ -78,11 +78,53 @@ keeps_own_remote_control() { # keeps_own_remote_control <arg>...
   return 1
 }
 
-# How a program drives this launch over Claude Code's stream-json protocol (the Agent SDK does,
-# and so do hosts built on it): "stream" when it also sends its prompts that way, so claude
-# stays open between turns; "output" when it only reads the events of one run. Prints nothing
-# for any other launch. Arguments after `--` are text, not flags.
-sdk_host_mode() { # sdk_host_mode <arg>...
+# What a claude flag does with the words after it. "none": it takes no value, so a word after it
+# is the prompt. "many": it takes every word up to the next flag. Anything else is "one", a flag
+# this list does not know too: taking a prompt for its value repeats the prompt after a handoff,
+# taking its value for the prompt would break the relaunch. From `claude --help` (2.1.354).
+flag_takes() { # flag_takes <flag>
+  case "$1" in
+    --*=*) echo none ;;
+    --add-dir | --allowedTools | --allowed-tools | --betas | --disallowedTools | --disallowed-tools | --file | --mcp-config | --tools) echo many ;;
+    -c | --continue | -p | --print | -cp | -pc | -h | --help | -v | --version | --verbose | --bare | --brief | --bg | --background | \
+      --allow-account-switch | --allow-dangerously-skip-permissions | --dangerously-skip-permissions | --ax-screen-reader | \
+      --chrome | --no-chrome | --desktop | --disable-slash-commands | --exclude-dynamic-system-prompt-sections | --fork-session | \
+      --forward-subagent-text | --ide | --include-hook-events | --include-partial-messages | --no-session-persistence | \
+      --replay-user-messages | --restricted | --safe-mode | --strict-mcp-config | --tmux) echo none ;;
+    *) echo one ;;
+  esac
+}
+
+# Sets RELAUNCH to the arguments that also hold for the launch after a handoff, which resumes
+# the session: without the prompt (the session has it already, and would run it a second time)
+# and without --session-id and --fork-session (claude refuses the first beside --resume, and
+# the second would go on in a copy).
+relaunch_args() { # relaunch_args <arg>...
+  RELAUNCH=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) return 0 ;; # only text follows
+      --session-id) shift; [ $# -eq 0 ] || shift; continue ;;
+      --session-id=* | --fork-session) shift; continue ;;
+      -?*) ;;
+      *) shift; continue ;; # the prompt
+    esac
+    local takes; takes="$(flag_takes "$1")"
+    RELAUNCH+=("$1"); shift
+    while [ "$takes" != "none" ] && [ $# -gt 0 ]; do
+      case "$1" in -?*) break ;; esac
+      RELAUNCH+=("$1"); shift
+      [ "$takes" = "many" ] || break
+    done
+  done
+}
+
+# Whether claude is launched once, with no handoff loop. "stream": a program drives it over
+# Claude Code's stream-json protocol (the Agent SDK does, and so do hosts built on it), and
+# claude stays open between turns. "output": one run that prints its answer and ends (-p, or
+# stream-json output alone). Prints nothing for any other launch. Arguments after `--` are
+# text, not flags.
+single_launch_mode() { # single_launch_mode <arg>...
   local mode="" prev="" a
   for a in "$@"; do
     [ "$a" = "--" ] && break
@@ -92,7 +134,7 @@ sdk_host_mode() { # sdk_host_mode <arg>...
     esac
     case "$a" in
       --input-format=stream-json) mode="stream" ;;
-      --output-format=stream-json) mode="${mode:-output}" ;;
+      --output-format=stream-json | -p | --print | -cp | -pc) mode="${mode:-output}" ;;
     esac
     case "$a" in --input-format | --output-format) prev="$a " ;; *) prev="" ;; esac
   done

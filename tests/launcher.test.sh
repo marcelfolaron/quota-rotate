@@ -209,12 +209,51 @@ bash "$ROTATE" -r "$SID" -p hello 2>/dev/null
 # launch_n hides -p calls (they are probes there): read the log itself.
 assert_eq "ARGV: [-r] [$SID] [-p] [hello]" "$(grep '^ARGV:' "$LOG" | tail -n 1)" "argv" && ok
 
-begin "text after -- is not a flag: the name is still added"
+begin "text after -- is not a flag: the name is still added, and the text is not sent again"
 world; register default 90; register work 40; register personal 10
 transcript "$SID" "$RC_ROW" "$(title_row "Paper lead")"
 scenario "handoff work $SID threshold" "exit 0"
 bash "$ROTATE" -- --rc 2>/dev/null
-assert_eq "ARGV: [--resume] [$SID] [--remote-control=Paper lead] [--] [--rc]" "$(launch_n 2)" "second argv" && ok
+assert_eq "ARGV: [--resume] [$SID] [--remote-control=Paper lead]" "$(launch_n 2)" "second argv" && ok
+
+# relaunched <first-launch args>...: the arguments of the launch after a threshold handoff.
+relaunched() {
+  world; register default 90; register work 40; register personal 10
+  scenario "handoff work sid-1 threshold" "exit 0"
+  bash "$ROTATE" "$@" 2>/dev/null
+  launch_n 2
+}
+
+begin "the prompt goes to the first launch only, wherever it stands; flags and their values stay"
+assert_eq "ARGV: [--resume] [sid-1]" "$(relaunched "do it")" "alone" &&
+assert_eq "ARGV: [--resume] [sid-1] [--model] [opus]" "$(relaunched "do it" --model opus)" "before a flag" &&
+assert_eq "ARGV: [--resume] [sid-1] [--model] [opus] [--verbose]" "$(relaunched --model opus --verbose "do it")" "after a flag without a value" &&
+assert_eq "ARGV: [--resume] [sid-1] [--model=opus]" "$(relaunched --model=opus "do it")" "after --flag=value" &&
+assert_eq "ARGV: [--resume] [sid-1] [--add-dir] [/a] [/b] [--ide]" "$(relaunched --add-dir /a /b --ide "do it")" "after a list" &&
+assert_eq "ARGV: [--resume] [sid-1] [--ide]" "$(relaunched --ide -- "do it")" "after --" && ok
+
+begin "a flag the launcher does not know keeps the word after it"
+assert_eq "ARGV: [--resume] [sid-1] [--new-flag] [value] [--ide]" "$(relaunched --new-flag value --ide)" "argv" && ok
+
+begin "--session-id and --fork-session go to the first launch only: claude refuses the one beside --resume"
+assert_eq "ARGV: [--resume] [sid-1] [--model] [opus]" "$(relaunched --session-id "$SID" --model opus "do it")" "two words" &&
+assert_eq "ARGV: [--resume] [sid-1]" "$(relaunched "--session-id=$SID" --fork-session)" "one word" && ok
+
+begin "the first launch still gets the prompt; after a hard limit the resume prompt stands alone"
+world; register default 90; register work 40; register personal 10
+scenario "handoff work sid-1 rate_limit" "exit 0"
+bash "$ROTATE" --model opus "do it" 2>/dev/null
+assert_eq "ARGV: [--model] [opus] [do it]" "$(launch_n 1)" "first" &&
+assert_eq "ARGV: [--resume] [sid-1] [$RESUME_TEXT] [--model] [opus]" "$(launch_n 2)" "second" && ok
+
+begin "a -p run is launched once, with its stdin, and offers the mod no handoff"
+for flag in -p --print -cp; do
+  world; register default 90; register work 40
+  scenario "exit 0"
+  printf 'piped' | bash "$ROTATE" --model opus "$flag" "do it" 2>/dev/null
+  assert_eq 1 "$(grep -c '^ARGV: .*do it' "$LOG")" "$flag launches" &&
+  assert_contains "$(grep -A1 '^ARGV: .*do it' "$LOG")" "QUOTA_ROTATE_ACCOUNT=work QUOTA_ROTATE_HANDOFF=<unset>" || break
+done && ok
 
 begin "a first launch that resumes by id (-r <id>) is named"
 world; register default 5
