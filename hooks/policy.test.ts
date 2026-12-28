@@ -12,8 +12,10 @@ import {
   isSdkSession,
   isStale,
   isUsableNext,
+  leavesWork,
   handoffLauncherPid,
   matchAccount,
+  NO_WORK,
   ownsHandoff,
   pickNext,
   probeArgv,
@@ -21,6 +23,7 @@ import {
   rankCandidates,
   sdkNextPath,
   startedTaskId,
+  takenOver,
 } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
@@ -262,5 +265,22 @@ describe('an SDK session', () => {
     expect(endedTaskIds('<task-id>b1</task-id><status>completed</status>')).toEqual(['b1'])
     expect(endedTaskIds('<task-id>b1</task-id><tool-use-id>toolu_1</tool-use-id><status>completed</status>')).toEqual(['b1', 'toolu_1'])
     expect(endedTaskIds('<task-id>b1</task-id><status>running</status>')).toEqual([])
+  })
+
+  test('knows by its name and input that a call will leave work behind', () => {
+    expect(leavesWork('Bash', { command: 'make', run_in_background: true })).toBe(true)
+    expect(leavesWork('Monitor', { command: 'watch' })).toBe(true)
+    expect(leavesWork('ScheduleWakeup', { delaySeconds: 60 })).toBe(true)
+    expect(leavesWork('Bash', { command: 'ls' })).toBe(false)
+    expect(leavesWork('Bash', undefined)).toBe(false)
+    expect(leavesWork('Agent', { run_in_background: true })).toBe(false)
+  })
+
+  test('a copy that takes the record over counts calls in flight as started', () => {
+    const started = [{ id: 'm1', toolUseId: 'toolu_m' }]
+    expect(takenOver({ ...NO_WORK, turnId: 't1', started, calls: ['toolu_b'] })).toEqual({
+      ...NO_WORK, turnId: 't1', started: [...started, { id: '', toolUseId: 'toolu_b' }], calls: [],
+    })
+    expect(takenOver(NO_WORK)).toEqual(NO_WORK)
   })
 })

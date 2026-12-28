@@ -1,7 +1,7 @@
 // Pure decisions: which account has headroom, how a reading ages, how a row is drawn,
 // what the mod runs on the host. Nothing here touches `$`, so `claude plugin test`
 // checks it without a session.
-import type { AccountUsage, Handoff, RegistryAccount, Snapshot, UsageWindow } from '../types'
+import type { AccountUsage, Handoff, RegistryAccount, Snapshot, UsageWindow, Work } from '../types'
 
 export const PLUGIN_NAME = 'quota-rotate'
 export const BASE_DIR_NAME = '.claude-accounts'
@@ -304,13 +304,37 @@ export function sdkEndDelayMs(outputLength: number, baseMs: number): number {
 /** Tools that leave work behind their call without a task id in the result: a watch, a workflow, a scheduled wakeup. */
 const LEAVES_WORK: ReadonlySet<string> = new Set(['Monitor', 'Workflow', 'CronCreate', 'ScheduleWakeup'])
 
+/** True when a tool call, by its name and input, will leave work behind. Agents are left out: $.agent.list() reports them. */
+export function leavesWork(toolName: string, input: unknown): boolean {
+  const isBackground = (input as { run_in_background?: unknown } | null | undefined)?.run_in_background === true
+  return (isBackground && toolName !== 'Agent') || LEAVES_WORK.has(toolName)
+}
+
 /** The id of the background task a tool call left running, `''` when it started one without naming it, else undefined. */
 export function startedTaskId(toolName: string, input: unknown, response: unknown): string | undefined {
   const id = (response as { backgroundTaskId?: unknown } | null | undefined)?.backgroundTaskId
   if (typeof id === 'string' && id !== '') return id
-  const isBackground = (input as { run_in_background?: unknown } | null | undefined)?.run_in_background === true
-  // Agents are left out: $.agent.list() reports them.
-  return (isBackground && toolName !== 'Agent') || LEAVES_WORK.has(toolName) ? '' : undefined
+  return leavesWork(toolName, input) ? '' : undefined
+}
+
+/** What a session knows when nothing ran in it yet. */
+export const NO_WORK: Work = {
+  turnId: '',
+  hasFinishedTurn: false,
+  background: [],
+  started: [],
+  calls: [],
+  wakeups: 0,
+  next: null,
+}
+
+/**
+ * The kept record as a newly loaded copy of the mod takes it over. The result of a call that was in
+ * flight can have been lost with the old copy, so its task counts as started: its result, its end or
+ * the next `Stop` settles it.
+ */
+export function takenOver(work: Work): Work {
+  return { ...work, calls: [], started: [...work.started, ...work.calls.map(toolUseId => ({ id: '', toolUseId }))] }
 }
 
 /** The ids a background-task notification reports as ended: the task's, and that of the tool call that started it. */
