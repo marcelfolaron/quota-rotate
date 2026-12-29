@@ -137,6 +137,7 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     }
     return { value: ok }
   })
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.cwd', () => ({ value: '/work' }))
   on('session.usage', () => ({
@@ -302,6 +303,36 @@ describe('handing off', () => {
     expect(h.handoff()).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
     await clock.advance(750)
     expect(h.isEnded()).toBe(true)
+  })
+
+  test('a model limit is noted on this account and stays noted; other limits note nothing', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    mock.clock(on, { now: NOW })
+    const mine = () => JSON.parse(h.files.get(`${BASE}/usage/work.json`) ?? '{}') as AccountUsage
+    await $.session.start(START)
+    await $.session.measure(measure(40))
+    await $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: "You've hit your weekly limit · resets 1pm" } as never)
+    expect(mine().exhaustedModels).toBeUndefined()
+    await $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: "You've hit your Fable limit · resets Jan 2 at 1pm" } as never)
+    expect(h.handoff()?.to).toBe('personal')
+    expect(mine().exhaustedModels).toEqual({ fable: LATER })
+    expect(mine().windows.five_hour?.percentUsed).toBe(40)
+    await $.session.measure(measure(41))
+    expect(mine().exhaustedModels).toEqual({ fable: LATER })
+    expect(mine().windows.five_hour?.percentUsed).toBe(41)
+  })
+
+  test('two accounts out of the same model do not hand a session back and forth', async ($, on) => {
+    const personal = { ...reading('personal', 10), exhaustedModels: { fable: LATER } }
+    const h = host(on, LAUNCHER_ENV, { ...files(), [`${BASE}/usage/personal.json`]: JSON.stringify(personal) })
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.measure(measure(40))
+    await $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: "You've hit your Fable limit · resets Jan 2 at 1pm" } as never)
+    await clock.advance(5_000)
+    expect(h.handoff()).toBeUndefined()
+    expect(h.isEnded()).toBe(false)
+    expect(h.toasts.some(t => t.includes('no other account has headroom'))).toBe(true)
   })
 
   test('without the launcher it asks for /login instead', async ($, on) => {
