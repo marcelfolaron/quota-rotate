@@ -27,7 +27,7 @@ import { pathToFileURL } from 'node:url'
 const HOLD_MS = 60_000
 
 /** The host's requests that change the running claude: a new one starts from the command line and knows none. */
-const SETTING_REQUESTS = new Set(['set_permission_mode', 'set_model', 'set_max_thinking_tokens', 'apply_flag_settings', 'mcp_set_servers', 'mcp_toggle'])
+const SETTING_REQUESTS = new Set(['set_permission_mode', 'set_model', 'set_max_thinking_tokens', 'apply_flag_settings', 'mcp_set_servers', 'mcp_toggle', 'set_mcp_permission_mode_override'])
 
 /** Flags that say which session a launch opens, and whether a value follows. */
 const SESSION_FLAGS = { '--session-id': true, '--resume': true, '-r': true, '--resume-session-at': true, '--fork-session': false, '--continue': false, '-c': false }
