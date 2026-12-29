@@ -48,6 +48,8 @@ export type Handoff = {
   cwd: string
   reason: 'threshold' | 'rate_limit' | 'manual'
   at: string
+  /** SDK sessions: the accounts whose limit cut the same work, `from` included. The work is not sent back to one of them. */
+  tried?: string[]
 }
 
 export type BackgroundTask = { id: string; type: string; status: string; description: string }
@@ -75,6 +77,10 @@ export type Work = {
   wakeups: number
   /** The switch an SDK session waits to carry out, so a reload does not forget it. */
   next: { to: string; reason: Handoff['reason'] } | null
+  /** The switch (its note's `at`) after which this process already asked the model to go on: a reload does not ask twice. */
+  continued?: string
+  /** The accounts whose limit cut the work this session still tries to finish; empty once a turn ended well or a person wrote. */
+  tried?: string[]
   /** True once the process list showed a tool shell of this session: from then on it answers for commands and watches. */
   seesShells?: boolean
 }

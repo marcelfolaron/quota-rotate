@@ -20,15 +20,15 @@ import type { AgentStatus, EngineInterface, Register, SessionRateLimit, SessionS
 import type { AccountUsage, Handoff, Registry, RegistryAccount, Snapshot, Work } from '../types'
 import type { ProbeMark } from './policy'
 import {
-  BASE_DIR_NAME,
   accountNameOf,
   bar,
+  BASE_DIR_NAME,
   bindingPercent,
   clampThreshold,
   colorOf,
   END_HELD_EXIT,
-  endSessionArgv,
   endedTaskIds,
+  endSessionArgv,
   formatAge,
   formatReset,
   hasReading,
@@ -44,16 +44,18 @@ import {
   modelLimitUntil,
   NO_WORK,
   ownPidArgv,
+  ownRelayPid,
   ownsHandoff,
   parentPidArgv,
   parseToolShells,
   pickNext,
-  probeArgv,
-  probeVerdict,
   PROBE_AFTER_MS,
   PROBE_RETRY_MS,
   PROBE_TIMEOUT_MS,
+  probeArgv,
+  probeVerdict,
   rankCandidates,
+  relaySignalArgv,
   sdkEndDelayMs,
   sdkLogPath,
   sdkNextPath,
@@ -64,6 +66,7 @@ import {
   takenOver,
   toolShellsArgv,
   windowLabel,
+  withoutTried,
 } from './policy'
 import type { EndHold, ToolShells } from './policy'
 
@@ -90,6 +93,8 @@ type Identity = {
   handoffPath: string | undefined
   /** An SDK host started this claude through the launcher, and starts the next one too. */
   isSdk: boolean
+  /** The relay between that host and this claude, which starts the next claude after a hard limit. */
+  relayPid: number | undefined
   switchAt: number
   claudeBin: string
   /** A headless probe run: record only, never probe, switch or draw. */
@@ -112,6 +117,7 @@ let identity: Identity = {
   baseDir: '',
   handoffPath: undefined,
   isSdk: false,
+  relayPid: undefined,
   switchAt: 95,
   claudeBin: 'claude',
   isProbe: false,
@@ -387,8 +393,42 @@ async function writeHandoff($: EngineInterface, to: string, reason: Handoff['rea
     reason,
     at: new Date(await $.clock.now()).toISOString(),
   }
+  if (identity.isSdk && reason === 'rate_limit') handoff.tried = [...new Set([...(work.tried ?? []), identity.me])]
   await $.fs.write(path, JSON.stringify(handoff, null, 2) + '\n')
   return true
+}
+
+/** The relay that started this very claude; a claude below it only inherits the variable. */
+async function findRelay($: EngineInterface, offered: string | undefined): Promise<number | undefined> {
+  if (offered === undefined || offered === '') return undefined
+  try {
+    const ran = await $.process.run(parentPidArgv(), { timeoutMs: 5_000 })
+    return ran.exitCode === 0 ? ownRelayPid(offered, ran.stdout) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Tells the relay to keep the host's lines back, or to pass them on again. Without a relay there is nothing to tell. */
+async function signalRelay($: EngineInterface, what: 'hold' | 'release'): Promise<void> {
+  if (identity.relayPid === undefined) return
+  try {
+    await $.process.run(relaySignalArgv(identity.relayPid, what), { timeoutMs: 5_000 })
+  } catch {
+    // Not held, a prompt of this second can end with the process, as without a relay. Not released, the relay does it itself.
+  }
+}
+
+/** After a switch at a hard limit: asks the model to go on with the turn that the limit cut. Once for each switch. */
+async function continueWork($: EngineInterface): Promise<void> {
+  const token = await $.env.get('QUOTA_ROTATE_CONTINUE')
+  const text = await $.env.get('QUOTA_ROTATE_CONTINUE_PROMPT')
+  if (identity.relayPid === undefined || !token || !text || work.continued === token) return
+  const tried = ((await $.env.get('QUOTA_ROTATE_TRIED')) ?? '').split(',').filter(name => name !== '')
+  await changeWork($, current => ({ ...current, continued: token, tried }))
+  await logDecision($, 'goes on', { tried })
+  // Not awaited: it waits until the session is idle, and the session starts once this hook returned.
+  $.prompt.submit({ text }).catch(error => $.ui.log(`could not go on after the switch: ${String(error).slice(0, 200)}`))
 }
 
 /** A handoff file nobody consumed (a reload, a refused exit) would relaunch the session on its next ordinary exit. */
@@ -547,11 +587,13 @@ async function endSession($: EngineInterface, to: string): Promise<void> {
   }
   if (!isSent) {
     // The checks that arrived meanwhile were turned away: one of them may have been the last event.
+    await signalRelay($, 'release')
     if (isAskedAgain && pending !== undefined) await attemptSwitch($)
     return
   }
   $.clock.after(EXIT_GRACE_MS, () => {
     isEnding = false
+    void signalRelay($, 'release')
     if (isSwitching) giveUpSwitch($, identity.isSdk ? `this process did not end: the session stays on ${identity.me}` : `the session did not end; type /exit to switch to ${to}`)
   })
 }
@@ -567,6 +609,8 @@ async function sendEnd($: EngineInterface, to: string): Promise<boolean> {
       // The host can have closed the session, or sent the next prompt, since the switch was scheduled.
       if (pending === undefined) return false
       const checkedAt = turnCount
+      // First of all: a prompt that is passed on before this begins a turn, which the checks below see.
+      await signalRelay($, 'hold')
       await writeHandoff($, to, pending.reason)
       if ((await busyWith($, false)) !== undefined) return false
       // Asked here alone: when a turn's end is raised, Claude Code can still say busy.
@@ -587,7 +631,10 @@ async function sendEnd($: EngineInterface, to: string): Promise<boolean> {
       $.ui.status(`switching to ${to} once the background command ends`)
       return false
     }
-    if (ran.exitCode === 0 && identity.isSdk) $.ui.log(`${identity.me} is out of quota: this process ends, and the next turn resumes the session as ${to}`)
+    if (ran.exitCode === 0 && identity.isSdk) {
+      const goesOn = identity.relayPid !== undefined && pending?.reason === 'rate_limit'
+      $.ui.log(`${identity.me} is out of quota: this process ends, and ${goesOn ? 'the session goes on' : 'the next turn resumes the session'} as ${to}`)
+    }
     if (ran.exitCode !== 0) {
       $.ui.log(`could not end the session: ${(ran.stderr || ran.stdout).trim().slice(0, 200)}`)
       giveUpSwitch($, identity.isSdk ? `could not end this process: the session stays on ${identity.me}` : `type /exit to switch to ${to}`)
@@ -656,12 +703,16 @@ async function switchTo($: EngineInterface, to: string, reason: Handoff['reason'
     }
     return
   }
+  // Set before anything is awaited: a limit and a full reading come at one moment, and the reading,
+  // decided second, would else make a hard limit a switch at the threshold.
+  isSwitching = true
+  pending = { to, reason, isAnnounced: false }
   if (!(await writeHandoff($, to, reason))) {
+    isSwitching = false
+    pending = undefined
     $.ui.toast(`not running under claude-rotate; run /login and pick ${to} yourself`, { timeoutMs: 12_000 })
     return
   }
-  isSwitching = true
-  pending = { to, reason, isAnnounced: false }
   loggedBusy = undefined
   await keepSwitch($)
   await logDecision($, 'switch decided', { to, reason })
@@ -731,7 +782,7 @@ async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForc
     $.ui.status(mine >= 70 ? `${identity.me} at ${mine}% (switches at ${identity.switchAt}%)` : undefined)
     return
   }
-  const accounts = await read($, registry)
+  const accounts = withoutTried(await read($, registry), work.tried ?? [])
   const model = await sessionModel($)
   let to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
   // A target chosen on a stale or missing reading is checked first: a probe is 5 s, a wrong handoff is a loop.
@@ -832,6 +883,7 @@ export const register: Register = (on, options) => {
       baseDir: `${home}/${BASE_DIR_NAME}`,
       handoffPath: launcher.path,
       isSdk,
+      relayPid: isSdk ? await findRelay($, await $.env.get('QUOTA_ROTATE_RELAY_PID')) : undefined,
       me: accountNameOf({ account: await $.env.get('QUOTA_ROTATE_ACCOUNT'), configDir, home }),
       claudeBin: (await $.env.get('CLAUDE_BIN')) ?? 'claude',
       isProbe,
@@ -904,6 +956,7 @@ export const register: Register = (on, options) => {
       missedLimit = undefined
       await meetLimit($, message)
     }
+    if (identity.isSdk) await continueWork($)
     return next(e)
   })
 
@@ -967,6 +1020,7 @@ export const register: Register = (on, options) => {
         hasFinishedTurn: true,
         // One that was refused raises no result. One of an agent's that still runs is the agent's, which is asked for.
         calls: [],
+        ...(e.reason === 'answer' ? { tried: [] } : {}),
       }))
       await attemptSwitch($)
     } else if (identity.isSdk) {
@@ -1116,6 +1170,8 @@ export const register: Register = (on, options) => {
         background: current.background.filter(task => !ended.includes(task.id)),
       }))
     }
+    // The host's own prompt: a person decided to go on, so every account counts again.
+    if ((work.tried ?? []).length > 0 && e.origin.kind !== 'plugin' && e.origin.kind !== 'task-notification') await changeWork($, current => ({ ...current, tried: [] }))
     const result = await next(e)
     // At a hard limit Claude Code can take a notification without a turn, so no turn's end follows it.
     if (ended.length > 0 && identity.isSdk) await attemptSwitch($)

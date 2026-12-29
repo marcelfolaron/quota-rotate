@@ -27,17 +27,20 @@ import {
   matchAccount,
   modelLimitUntil,
   NO_WORK,
+  ownRelayPid,
   ownsHandoff,
   parseToolShells,
   pickNext,
   probeArgv,
   probeVerdict,
   rankCandidates,
+  relaySignalArgv,
   sdkLogPath,
   sdkNextPath,
   startedTaskId,
   takenOver,
   TOOL_SHELLS_SCRIPT,
+  withoutTried,
 } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
@@ -397,5 +400,22 @@ describe('what holds an SDK session back', () => {
   test('the decision log sits beside the notes, under a plain session id alone', () => {
     expect(sdkLogPath('/b', 'abc-123')).toBe('/b/sdk-log/abc-123.jsonl')
     expect(sdkLogPath('/b', '../x')).toBeUndefined()
+  })
+})
+
+describe('the relay between an SDK host and this claude', () => {
+  test('counts only when it started this very claude', () => {
+    expect(ownRelayPid('55', '   55\n')).toBe(55)
+    expect(ownRelayPid('55', '99\n')).toBeUndefined()
+    expect(ownRelayPid('', '\n')).toBeUndefined()
+    expect(ownRelayPid(undefined, '55')).toBeUndefined()
+    expect(relaySignalArgv(55, 'hold')).toEqual(['kill', '-USR1', '55'])
+    expect(relaySignalArgv(55, 'release')).toEqual(['kill', '-USR2', '55'])
+  })
+
+  test('an account that was tried is no candidate, and stays in the registry', () => {
+    const registry = { a: { configDir: '/a' }, b: { configDir: '/b' } }
+    expect(withoutTried(registry, ['a'])).toEqual({ a: { configDir: '/a', enabled: false }, b: { configDir: '/b' } })
+    expect(pickNext({}, withoutTried(registry, ['a', 'b']), 'c', 0, 95)).toBeUndefined()
   })
 })
