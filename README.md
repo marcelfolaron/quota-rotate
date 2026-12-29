@@ -164,6 +164,11 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
 - When the account runs out, the mod waits until nothing runs: no turn, no agent, no
   background task and no scheduled wakeup, after a hard limit too. It then sends the host one `ui_log` line and
   ends the process (exit status 143). It sends no prompt of its own.
+- What runs is recorded in the session's state (`$.state`), which Claude Code itself holds.
+  The mod can be loaded again in the middle of a turn: on a plugin reload, or when any
+  plugin holds up the hooks worker for 20 seconds and Claude Code replaces it. The new copy
+  reads the record, so it still waits for a watch or a background command that it did not
+  see start. Whether a turn runs it also asks Claude Code itself, right before the end.
 - The host starts claude again for its next turn, with its own `--resume`. The launcher
   puts that session on the account the mod noted for it
   (`~/.claude-accounts/sdk-next/<session>.json`, valid for one hour), else on the emptiest.
@@ -175,6 +180,11 @@ The host must treat an exit between turns as normal and resume the session. A pr
 it sends in the moment claude ends fails with the exit; it has to be sent again. A
 wakeup scheduled in a turn that then hit the limit keeps the session where it is until a
 turn ends normally again, after the reset at the latest.
+
+When a plugin holds up the hooks worker, the hooks of those 20 seconds are lost. Two cases
+are not made up for if a hard limit follows before a turn ends normally: a background
+command whose start was lost whole is not waited for, and one whose end was lost keeps the
+session where it is, as a wakeup does.
 
 ## Accounts on disk
 
@@ -308,7 +318,7 @@ usage limit; it fails instead.
   copy and the link stays in the kept `before-share` folder.
 - **Readings age.** Between probes an idle account's reading can be up to six hours old;
   the pane colors the age when it is. A window whose reset time has passed counts as 0.
-- **Task status is as fresh as the last turn.** The list of background tasks comes from
+- **Task status is as fresh as the last turn.** In a terminal the list of background tasks comes from
   the `Stop` hook, so a task that finished after the last turn ended still counts as
   running until the next turn ends. An idle session burns nothing while it waits.
 - **`autoContinueAtUsageLimit`.** Claude Code's own setting (on by default) parks a session

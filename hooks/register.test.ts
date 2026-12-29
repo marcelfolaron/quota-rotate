@@ -4,8 +4,8 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import type { AccountUsage, Handoff } from '../types'
-import { END_SESSION_SCRIPT, OWN_PID_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER } from './policy'
+import type { AccountUsage, Handoff, Work } from '../types'
+import { END_SESSION_SCRIPT, NO_WORK, OWN_PID_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
 const HOME = '/home/u'
@@ -55,6 +55,12 @@ type Host = {
   agentsGate?: Promise<void>
   /** When set, PARENT_PID_SCRIPT exits 1, as with no `ps`. */
   parentPidFails: boolean
+  /** What `$.session.info()` says the session does; undefined: it does not say. */
+  status: 'busy' | 'waiting' | 'idle' | undefined
+  /** While set, a write of the session's work fails. */
+  writeFails: boolean
+  /** What the host keeps of the session's work: seeded, it is what an earlier copy of the mod left there. */
+  kept?: Work
   /** True once the mod ran the script that sends SIGTERM to the session. */
   isEnded: () => boolean
   handoff: () => Handoff | undefined
@@ -77,6 +83,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     parentPidFails: false,
     ownPid: '77',
     agentsFail: false,
+    status: 'idle',
+    writeFails: false,
     isEnded: () => state.runs.some(argv => argv[0] === 'sh' && argv[2] === END_SESSION_SCRIPT),
     handoff: () => {
       const text = state.files.get(HANDOFF)
@@ -139,6 +147,9 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
   })
   on('session.model', () => ({ value: 'claude-fable-5-2' }))
   on('session.id', () => ({ value: 'sess-1' }))
+  on('session.info', () => ({ value: state.status === undefined ? {} : { state: { status: state.status } } }) as never)
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.call', () => ({ result: {}, text: '' }) as never)
   on('session.cwd', () => ({ value: '/work' }))
   on('session.usage', () => ({
     value: { startedAt: NOW, context: { window: 200_000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 50, resetsAt: LATER }] },
@@ -154,6 +165,14 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     return { value: state.agents as never }
   })
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('state.get', (_, e, next) => (e.key === 'work' && state.kept !== undefined ? { value: { value: state.kept, version: 1 } } : next(e)) as never)
+  on('state.set', (_, e, next) => {
+    if (e.key !== 'work') return next(e)
+    if (state.writeFails) throw new Error('state not written')
+    state.kept = e.value as Work
+    return { value: { isSet: true, version: 1 } } as never
+  })
+  on('classic.PostToolUseFailure', () => ({}) as never)
   on('classic.PostToolUse', () => ({}) as never)
   on('prompt.submit', (_, e) => ({ text: e.text }) as never)
   on('ui.toast', (_, e) => {
@@ -367,6 +386,56 @@ describe('handing off', () => {
     expect(h.handoff()?.reason).toBe('manual')
     await clock.advance(750)
     expect(h.isEnded()).toBe(true)
+  })
+
+  test('loaded again in the middle of a turn, it still waits for that turn', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    h.kept = { ...NO_WORK, turnId: 't1', hasFinishedTurn: true }
+    h.status = 'busy'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.measure(measure(97))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(750)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('loaded again after a turn whose end was lost, it does not wait for that turn for ever', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    h.kept = { ...NO_WORK, turnId: 't1', hasFinishedTurn: true }
+    h.status = 'busy'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.measure(measure(97))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    h.status = 'idle'
+    await clock.advance(61_000)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a record that cannot be written once does not keep the turn alive', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    h.writeFails = true
+    await $.turn.complete(turnDone('t1')).catch(() => undefined)
+    h.writeFails = false
+    await clock.advance(61_000)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a terminal session keeps no record of its jobs', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { run_in_background: true }, tool_response: { backgroundTaskId: 'b7' }, tool_use_id: 'toolu_b' } as never)
+    expect(h.kept).toBeUndefined()
   })
 
   test('if the process survives the signal, the switch is handed back to the person', async ($, on) => {
@@ -627,6 +696,250 @@ describe('under an SDK host', () => {
     await $.turn.complete(turnDone('t1'))
     await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as never)
     await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+  })
+
+  // A plugin reload, or a hooks worker that Claude Code replaced: the mod is loaded anew within the same
+  // claude, with an empty memory of its own and `session.start` once more (2026-12-28: a session with a
+  // watch and a shell running was ended 0.8 s after its hard limit).
+  const WATCH = { id: 'm1', toolUseId: 'toolu_m' }
+  const SHELL = { id: 'b7', toolUseId: 'toolu_b' }
+  const ended = (task: { id: string; toolUseId: string }) =>
+    ({ text: `<task-id>${task.id}</task-id><tool-use-id>${task.toolUseId}</tool-use-id><status>completed</status>`, origin: { kind: 'task-notification' } }) as never
+  const inTurn: Work = { ...NO_WORK, turnId: 't1', hasFinishedTurn: true, started: [WATCH, SHELL] }
+
+  test('what runs is kept by the host at every step', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    expect(h.kept?.turnId).toBe('t1')
+    await $.classic.PostToolUse({ tool_name: 'Monitor', tool_input: {}, tool_response: { taskId: 'm1' }, tool_use_id: 'toolu_m' } as never)
+    expect(h.kept?.started).toEqual([{ id: '', toolUseId: 'toolu_m' }])
+    await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
+    await $.tool.call({ tool: 'Bash', command: 'ls', tool_use_id: 'toolu_ls' } as never)
+    expect(h.kept?.calls).toEqual(['toolu_b'])
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { run_in_background: true }, tool_response: { backgroundTaskId: 'b7' }, tool_use_id: 'toolu_b' } as never)
+    expect(h.kept).toEqual(expect.objectContaining({ calls: [], started: [{ id: '', toolUseId: 'toolu_m' }, SHELL] }))
+    await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_x' } as never)
+    const running = { id: 'm1', type: 'monitor', status: 'running', description: 'watch' }
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: [running], session_crons: [] } as never)
+    await $.turn.complete(turnDone('t1'))
+    expect(h.kept).toEqual(expect.objectContaining({ turnId: '', hasFinishedTurn: true, started: [], calls: [], background: [running] }))
+  })
+
+  test('loaded again in the middle of a turn, a hard limit waits for both jobs, one by one, then hands over', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = inTurn
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(120_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit(ended(SHELL))
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.turn.complete({ ...turnDone('t2'), reason: 'error' as const })
+    await clock.advance(120_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit(ended(WATCH))
+    await $.turn.start({ text: 'n', turnId: 't3' })
+    await $.turn.complete({ ...turnDone('t3'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
+  })
+
+  test('loaded again, events that come before session.start is done count and are not wiped by it', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [] }
+    const clock = mock.clock(on, { now: NOW })
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: [{ id: 'm1', type: 'monitor', status: 'running', description: 'watch' }], session_crons: [] } as never)
+    await $.turn.complete(turnDone('t1'))
+    await $.session.start(SDK_START)
+    await $.session.measure(measure(97))
+    await clock.advance(120_000)
+    expect(h.isEnded()).toBe(false)
+    expect(h.statuses.at(-1)).toBe('switching to personal once the background task ends')
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: [], session_crons: [] } as never)
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('loaded again while a job was being started, the call that failed after all holds nothing up', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [], calls: ['toolu_b'] }
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { run_in_background: true }, tool_use_id: 'toolu_b', error: 'no' } as never)
+    expect(h.kept?.calls).toEqual([])
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('loaded again while a job was being started, the job counts though its result was never heard', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [], calls: ['toolu_b'] }
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    // Still there for a copy after this one.
+    expect(h.kept).toEqual(expect.objectContaining({ calls: [], started: [{ id: '', toolUseId: 'toolu_b' }] }))
+    await clock.advance(120_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit(ended(SHELL))
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.turn.complete({ ...turnDone('t2'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('loaded again while it waits, the switch is still carried out once the last job is over', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'rate_limit' } }
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await clock.advance(61_000)
+    expect(h.isEnded()).toBe(false)
+    await $.prompt.submit(ended(SHELL))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
+  })
+
+  test('a turn taken over whose end was lost is over once the next one begins', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [] }
+    h.status = undefined
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.session.measure(measure(97))
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('the turn that the last end notice begins is not cut off', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'threshold' } }
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.prompt.submit(ended(SHELL))
+    await clock.advance(500)
+    await $.turn.start({ text: 'n', turnId: 't2' })
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.complete(turnDone('t2'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a turn that this copy never heard of is not cut off', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'threshold' } }
+    h.status = 'busy'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.prompt.submit(ended(SHELL))
+    // Between two of the minute's checks, so that the change of state alone can bring the end.
+    await clock.advance(100_000)
+    expect(h.isEnded()).toBe(false)
+    h.status = 'idle'
+    await $.session.state({ status: 'idle' })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a Claude Code that does not say what the session does: the turns that were heard count', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.status = undefined
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a limit that comes before session.start is done is decided once it is', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [] }
+    const clock = mock.clock(on, { now: NOW })
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    expect(h.toasts).toEqual([])
+    await $.session.start(SDK_START)
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
+  })
+
+  test('a model limit that comes before session.start is done is still noted on this account', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, started: [] }
+    const clock = mock.clock(on, { now: NOW })
+    await $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: "You've hit your Fable limit · resets Jan 2 at 1pm" } as never)
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await $.session.start(SDK_START)
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    const mine = JSON.parse(h.files.get(`${BASE}/usage/work.json`) ?? '{}') as AccountUsage
+    expect(Object.keys(mine.exhaustedModels ?? {})).toEqual(['fable'])
+  })
+
+  test('the pending switch is kept by the host, and forgotten there when it is given up', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    expect(h.kept?.next).toEqual({ to: 'personal', reason: 'rate_limit' })
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    await clock.advance(10_000)
+    expect(h.kept?.next).toBeNull()
+  })
+
+  test('a job taken over from a call and then ended does not come back with the next copy', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, turnId: '', started: [], calls: ['toolu_b'] }
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.prompt.submit(ended(SHELL))
+    expect(h.kept).toEqual(expect.objectContaining({ calls: [], started: [] }))
+  })
+
+  test('a call that was refused leaves nothing behind once its turn is over', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
+    expect(h.kept?.calls).toEqual(['toolu_b'])
+    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    expect(h.kept?.calls).toEqual([])
+  })
+
+  test('a Stop without a task list leaves the known jobs as they are', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { run_in_background: true }, tool_response: { backgroundTaskId: 'b7' }, tool_use_id: 'toolu_b' } as never)
+    await $.session.measure(measure(97))
+    await $.classic.Stop({ stop_hook_active: false } as never)
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
   })
 

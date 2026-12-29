@@ -15,9 +15,9 @@
 // here: claude ends itself once nothing at all runs in it, and the host's next turn starts
 // a new claude through the launcher, with the host's own resume, MCP and permission setup.
 import { atom, read, update } from 'claude-code'
-import type { AgentStatus, EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import type { AgentStatus, EngineInterface, Register, SessionRateLimit, SessionState } from 'claude-code'
 
-import type { AccountUsage, Handoff, Registry, RegistryAccount, Snapshot } from '../types'
+import type { AccountUsage, Handoff, Registry, RegistryAccount, Snapshot, Work } from '../types'
 import type { ProbeMark } from './policy'
 import {
   BASE_DIR_NAME,
@@ -34,9 +34,11 @@ import {
   isInstalled,
   isSdkSession,
   isStale,
+  leavesWork,
   limitedModelOf,
   matchAccount,
   modelLimitUntil,
+  NO_WORK,
   ownPidArgv,
   ownsHandoff,
   parentPidArgv,
@@ -53,6 +55,7 @@ import {
   SHIMS,
   shimScript,
   startedTaskId,
+  takenOver,
   windowLabel,
 } from './policy'
 
@@ -69,6 +72,7 @@ const BUSY_AGENT: ReadonlySet<AgentStatus> = new Set<AgentStatus>(['pending', 'r
 
 const snapshot = atom({ plugin: 'quota-rotate', key: 'snapshot' } as const, {})
 const registry = atom({ plugin: 'quota-rotate', key: 'registry' } as const, {})
+const keptWork = atom({ plugin: 'quota-rotate', key: 'work' } as const, NO_WORK)
 
 type Identity = {
   me: string
@@ -93,8 +97,6 @@ type Pending = {
   isAnnounced: boolean
 }
 
-type BackgroundTask = { id: string; type: string; status: string; description: string }
-
 let identity: Identity = {
   me: 'default',
   configDir: '',
@@ -118,22 +120,24 @@ let lastNagAt = 0
 const probing = new Set<string>()
 /** Accounts whose last probe from this session failed: the failure is said once, not on every retry. */
 const probeFailed = new Set<string>()
-/** Main-agent turns in flight, by id. */
+/** Turns in flight, by id. */
 const turns = new Set<string>()
-/** The background tasks the last `Stop` reported. */
-let backgroundTasks: BackgroundTask[] = []
-/** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none, so an SDK session keeps its own count. */
-let startedTasks: { id: string; toolUseId: string }[] = []
-/** The wakeups the last `Stop` reported (cron, /loop): they fire in this process alone, so an SDK session with one stays. */
-let scheduledWakeups = 0
-/** Whether a main turn ended in this process: an SDK session never ends itself before its first. */
-let hasFinishedTurn = false
+/** What runs in this session; changed through changeWork alone, which keeps the host's copy in step. */
+let work: Work = NO_WORK
+/** Whether `work` was read from the host's copy yet. */
+let isWorkLoaded = false
+/** The turn that `work` named when this copy took it over: its end can have been lost with the old copy. */
+let takenTurn = ''
+/** Whether `session.start` told this copy who it is. After a reload other events can come before that. */
+let isStarted = false
+/** A usage limit that came before that; decided once it did. */
+let missedLimit: { message: string | undefined } | undefined
+/** Characters the last main turn put out: they set how long an SDK session waits before it ends. */
+let outputLength = 0
 /** Counts main turns begun: an SDK session's end, scheduled at one count, is off once another turn began. */
 let turnCount = 0
 /** The turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
 let endingAt: number | undefined
-/** Characters the last main turn put out: they set how long an SDK session waits before it ends. */
-let outputLength = 0
 
 function parseJson<T>(text: string): T | undefined {
   try {
@@ -375,8 +379,57 @@ async function dropHandoff($: EngineInterface): Promise<void> {
   await $.process.run(['rm', '-f', identity.handoffPath], { timeoutMs: 5_000 })
 }
 
+/**
+ * Takes over what an earlier copy of this mod recorded in the same claude; nothing on a first load.
+ * `session.start` is too late for it: after a reload the other events do not wait for that one.
+ */
+async function loadWork($: EngineInterface): Promise<void> {
+  if (isWorkLoaded) return
+  const kept = await read($, keptWork)
+  if (isWorkLoaded) return
+  isWorkLoaded = true
+  work = takenOver(kept)
+  takenTurn = work.turnId
+  if (takenTurn !== '') turns.add(takenTurn)
+  // For the next copy as well: a turn's end clears the calls in the host's record.
+  if (kept.calls.length > 0) await update($, keptWork, takenOver)
+}
+
+/**
+ * What Claude Code says the session does: it knows the turns whose events went to a copy that is gone.
+ * Undefined where it does not say; an answer that cannot be read counts as busy.
+ */
+async function sessionStatus($: EngineInterface): Promise<SessionState['status'] | undefined> {
+  try {
+    return (await $.session.info()).state?.status
+  } catch {
+    return 'busy'
+  }
+}
+
+/** Whether jobs are tracked: an SDK session's end ends them, and before `session.start` this can be one. */
+function tracksJobs(): boolean {
+  return identity.isSdk || !isStarted
+}
+
+/**
+ * Applies one change to the record and to the host's copy, which a reload of this mod starts from. The
+ * host gets the change, not the record: an old copy's last hooks can still write beside the new one's.
+ */
+async function changeWork($: EngineInterface, change: (current: Work) => Work): Promise<void> {
+  await loadWork($)
+  work = change(work)
+  await update($, keptWork, change)
+}
+
 /** What the session is in the middle of, or undefined when it is idle. */
 async function busyWith($: EngineInterface, isForced: boolean): Promise<string | undefined> {
+  try {
+    await loadWork($)
+    if (turns.has(takenTurn) && (await sessionStatus($)) === 'idle') turns.delete(takenTurn)
+  } catch {
+    return 'a task check'
+  }
   if (turns.size > 0) return 'this turn'
   if (identity.isSdk) return sdkBusyWith($)
   // A forced switch (rate limit, or asked for) waits for the turn alone: agents on this account are blocked too.
@@ -388,7 +441,7 @@ async function busyWith($: EngineInterface, isForced: boolean): Promise<string |
     agents = 0
   }
   if (agents > 0) return agents === 1 ? 'the running agent' : `${agents} running agents`
-  const tasks = backgroundTasks.filter(task => task.status === 'running' || task.status === 'pending').length
+  const tasks = work.background.filter(task => task.status === 'running' || task.status === 'pending').length
   if (tasks > 0) return tasks === 1 ? 'the background task' : `${tasks} background tasks`
   return undefined
 }
@@ -399,22 +452,23 @@ async function busyWith($: EngineInterface, isForced: boolean): Promise<string |
  * and what cannot be read counts as running.
  */
 async function sdkBusyWith($: EngineInterface): Promise<string | undefined> {
-  if (!hasFinishedTurn) return 'the first turn'
+  if (!work.hasFinishedTurn) return 'the first turn'
   try {
     const agents = (await $.agent.list()).filter(agent => BUSY_AGENT.has(agent.status)).length
     if (agents > 0) return agents === 1 ? 'the running agent' : `${agents} running agents`
   } catch {
     return 'an agent check'
   }
-  const tasks = startedTasks.length + backgroundTasks.filter(task => task.status === 'running' || task.status === 'pending').length
+  const tasks = work.started.length + work.background.filter(task => task.status === 'running' || task.status === 'pending').length
   if (tasks > 0) return tasks === 1 ? 'the background task' : `${tasks} background tasks`
-  if (scheduledWakeups > 0) return 'the scheduled work'
+  if (work.wakeups > 0) return 'the scheduled work'
   return undefined
 }
 
 function giveUpSwitch($: EngineInterface, text: string): void {
   isSwitching = false
   pending = undefined
+  if (identity.isSdk) changeWork($, current => ({ ...current, next: null })).catch(error => $.ui.log(`could not clear the switch: ${String(error).slice(0, 200)}`))
   $.ui.status(undefined)
   $.ui.toast(text, { timeoutMs: 15_000 })
 }
@@ -431,6 +485,9 @@ async function endSession($: EngineInterface, to: string): Promise<void> {
       const checkedAt = turnCount
       await writeHandoff($, to, pending.reason)
       if ((await busyWith($, false)) !== undefined) return
+      // Asked here alone: when a turn's end is raised, Claude Code can still say busy.
+      const status = await sessionStatus($)
+      if (status !== undefined && status !== 'idle') return
       // The checks took time themselves: nothing awaits between this line and the signal.
       if (pending === undefined || turnCount !== checkedAt) return
       $.ui.log(`${identity.me} is out of quota: this process ends, and the next turn resumes the session as ${to}`)
@@ -489,6 +546,7 @@ async function switchTo($: EngineInterface, to: string, reason: Handoff['reason'
     if (pending !== undefined && reason !== 'threshold' && pending.reason === 'threshold') {
       pending = { ...pending, reason }
       await writeHandoff($, pending.to, reason)
+      await keepSwitch($)
       await attemptSwitch($)
     }
     return
@@ -499,7 +557,15 @@ async function switchTo($: EngineInterface, to: string, reason: Handoff['reason'
   }
   isSwitching = true
   pending = { to, reason, isAnnounced: false }
+  await keepSwitch($)
   await attemptSwitch($)
+}
+
+/** Records the pending switch of an SDK session: at a hard limit nothing would decide it a second time after a reload. */
+async function keepSwitch($: EngineInterface): Promise<void> {
+  if (!identity.isSdk || pending === undefined) return
+  const next = { to: pending.to, reason: pending.reason }
+  await changeWork($, current => ({ ...current, next }))
 }
 
 /** The session's model, or undefined where it cannot be read: then every account is a candidate. */
@@ -518,6 +584,13 @@ async function noteModelLimit($: EngineInterface, message: string | undefined): 
   const mine = (await read($, snapshot))[identity.me]
   const limits = Object.entries(mine?.windows ?? {}).map(([kind, window]) => ({ kind, ...window }))
   await record($, limits, { [family]: modelLimitUntil(mine, await $.clock.now()) })
+}
+
+/** A turn failed on a usage limit: `message` is what Claude Code said about it. */
+async function meetLimit($: EngineInterface, message: string | undefined): Promise<void> {
+  await refreshSnapshot($)
+  await noteModelLimit($, message)
+  await maybeSwitch($, 'rate_limit', true)
 }
 
 async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForced: boolean): Promise<void> {
@@ -593,6 +666,17 @@ async function setup($: EngineInterface): Promise<string> {
 
 export const register: Register = (on, options) => {
   identity = { ...identity, switchAt: clampThreshold(options.switch_at) }
+  isSwitching = false
+  pending = undefined
+  turns.clear()
+  work = NO_WORK
+  isWorkLoaded = false
+  takenTurn = ''
+  isStarted = false
+  missedLimit = undefined
+  outputLength = 0
+  turnCount = 0
+  endingAt = undefined
 
   on('session.start', async ($, e, next) => {
     const home = (await $.env.get('HOME')) ?? ''
@@ -624,21 +708,17 @@ export const register: Register = (on, options) => {
       isInteractive: e.isInteractive,
       isInstalled: isInstalled(await readIfExists($, `${configDir}/plugins/installed_plugins.json`)),
     }
-    isSwitching = false
-    pending = undefined
-    turns.clear()
-    backgroundTasks = []
-    startedTasks = []
-    scheduledWakeups = 0
-    hasFinishedTurn = false
-    turnCount = 0
-    endingAt = undefined
-    outputLength = 0
+    await loadWork($)
+    if (isSdk && work.next !== null && pending === undefined) {
+      isSwitching = true
+      pending = { ...work.next, isAnnounced: true }
+    }
     await loadRegistry($)
     await refreshSnapshot($)
     await identify($)
     const live = await $.session.usage()
     if (live.rateLimits.length > 0) await record($, live.rateLimits)
+    isStarted = true
     if (identity.isProbe) return next(e)
 
     await writePluginRoot($)
@@ -689,6 +769,11 @@ export const register: Register = (on, options) => {
       ].join(' · '),
     )
     if (e.isInteractive) void $.ui.open({ id: PANE, title: 'Quota' })
+    if (missedLimit !== undefined) {
+      const { message } = missedLimit
+      missedLimit = undefined
+      await meetLimit($, message)
+    }
     return next(e)
   })
 
@@ -728,10 +813,16 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'quota-setup' }, async $ => ({ text: await setup($) }))
 
-  on('turn.start', ($, e, next) => {
+  on('turn.start', async ($, e, next) => {
     turns.add(e.turnId)
     turnCount += 1
-    if (e.agentId === undefined) outputLength = 0
+    if (e.agentId === undefined) {
+      outputLength = 0
+      await loadWork($)
+      // One main turn at a time: an earlier one whose end was lost with an old copy is over.
+      if (takenTurn !== e.turnId) turns.delete(takenTurn)
+      await changeWork($, current => ({ ...current, turnId: e.turnId }))
+    }
     return next(e)
   })
 
@@ -740,14 +831,29 @@ export const register: Register = (on, options) => {
     // A subagent's run raises no turn.start and completes under its own id, so this is a no-op for it.
     turns.delete(e.turnId)
     if (e.agentId === undefined) {
-      hasFinishedTurn = true
       outputLength += e.answer.length
+      await changeWork($, current => ({
+        ...current,
+        turnId: current.turnId === e.turnId ? '' : current.turnId,
+        hasFinishedTurn: true,
+        // One that was refused raises no result. One of an agent's that still runs is the agent's, which is asked for.
+        calls: [],
+      }))
+      await attemptSwitch($)
     }
-    if (e.agentId === undefined) await attemptSwitch($)
+    return result
+  })
+
+  // Claude Code says idle after a turn's end is raised, and alone tells the end of a turn this copy did not hear.
+  on('session.state', async ($, e, next) => {
+    const result = await next(e)
+    if (e.status === 'idle' && identity.isSdk) await attemptSwitch($)
     return result
   })
 
   on('session.measure', async ($, e, next) => {
+    // session.start reads the usage itself.
+    if (!isStarted) return next(e)
     if (e.rateLimits.length > 0) await record($, e.rateLimits)
     await maybeSwitch($, 'threshold', false)
     return next(e)
@@ -762,32 +868,64 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('classic.PostToolUse', ($, e, next) => {
-    if (identity.isSdk) {
-      const id = startedTaskId(e.tool_name, e.tool_input, e.tool_response)
-      if (id !== undefined) startedTasks.push({ id, toolUseId: e.tool_use_id })
+  // Noted before it runs: the hook that hears its result can be lost with the hooks worker.
+  on('classic.PreToolUse', async ($, e, next) => {
+    const id = e.tool_use_id
+    // This event carries the tool's arguments beside its name.
+    if (tracksJobs() && id !== undefined && leavesWork(e.tool, e)) await changeWork($, current => ({ ...current, calls: [...current.calls, id] }))
+    return next(e)
+  })
+
+  on('classic.PostToolUse', async ($, e, next) => {
+    if (tracksJobs()) {
       outputLength += JSON.stringify(e.tool_response ?? '').length
+      const id = startedTaskId(e.tool_name, e.tool_input, e.tool_response)
+      if (id !== undefined) {
+        await changeWork($, current => ({
+          ...current,
+          calls: current.calls.filter(call => call !== e.tool_use_id),
+          started: [...current.started.filter(task => task.toolUseId !== e.tool_use_id), { id, toolUseId: e.tool_use_id }],
+        }))
+      }
     }
     return next(e)
   })
 
-  on('prompt.submit', ($, e, next) => {
-    if (identity.isSdk && e.origin.kind === 'task-notification') {
-      const ended = endedTaskIds(e.text)
-      startedTasks = startedTasks.filter(task => !ended.includes(task.id) && !ended.includes(task.toolUseId))
-      backgroundTasks = backgroundTasks.filter(task => !ended.includes(task.id))
+  on('classic.PostToolUseFailure', async ($, e, next) => {
+    if (tracksJobs() && leavesWork(e.tool_name, e.tool_input)) {
+      await changeWork($, current => ({
+        ...current,
+        calls: current.calls.filter(call => call !== e.tool_use_id),
+        started: current.started.filter(task => task.toolUseId !== e.tool_use_id),
+      }))
     }
     return next(e)
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const ended = tracksJobs() && e.origin.kind === 'task-notification' ? endedTaskIds(e.text) : []
+    if (ended.length > 0) {
+      await changeWork($, current => ({
+        ...current,
+        started: current.started.filter(task => !ended.includes(task.id) && !ended.includes(task.toolUseId)),
+        background: current.background.filter(task => !ended.includes(task.id)),
+      }))
+    }
+    const result = await next(e)
+    // At a hard limit Claude Code can take a notification without a turn, so no turn's end follows it.
+    if (ended.length > 0 && identity.isSdk) await attemptSwitch($)
+    return result
   })
 
   on('classic.Stop', async ($, e, next) => {
-    startedTasks = []
-    scheduledWakeups = e.session_crons?.length ?? 0
-    backgroundTasks = (e.background_tasks ?? []).map(task => ({
-      id: task.id,
-      type: task.type,
-      status: task.status,
-      description: task.description,
+    const { background_tasks: tasks, session_crons: crons } = e
+    await changeWork($, current => ({
+      ...current,
+      // Without a list, what is known stays: a missing list is no empty one.
+      ...(tasks === undefined
+        ? {}
+        : { started: [], background: tasks.map(({ id, type, status, description }) => ({ id, type, status, description })) }),
+      ...(crons === undefined ? {} : { wakeups: crons.length }),
     }))
     return next(e)
   })
@@ -799,9 +937,12 @@ export const register: Register = (on, options) => {
   })
 
   on('classic.StopFailure', { error: 'rate_limit' }, async ($, e, next) => {
-    await refreshSnapshot($)
-    await noteModelLimit($, e.last_assistant_message ?? e.error_details)
-    await maybeSwitch($, 'rate_limit', true)
+    const message = e.last_assistant_message ?? e.error_details
+    if (!isStarted) {
+      missedLimit = { message }
+      return next(e)
+    }
+    await meetLimit($, message)
     return next(e)
   })
 

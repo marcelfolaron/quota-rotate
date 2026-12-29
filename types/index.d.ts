@@ -50,11 +50,36 @@ export type Handoff = {
   at: string
 }
 
+export type BackgroundTask = { id: string; type: string; status: string; description: string }
+
+/**
+ * What runs in this session, as far as the mod heard. The host keeps it (`$.state`), because the mod's own
+ * memory goes when its code is loaded again within one claude: a plugin reload, or a hooks worker that
+ * Claude Code replaced (it runs every plugin's hooks, and one plugin that holds it up ends it for all).
+ */
+export type Work = {
+  /** The main turn in flight, '' between turns. */
+  turnId: string
+  /** Whether a main turn ended in this process: an SDK session never ends itself before its first. */
+  hasFinishedTurn: boolean
+  /** The background tasks the last `Stop` reported. */
+  background: BackgroundTask[]
+  /** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none. */
+  started: { id: string; toolUseId: string }[]
+  /** Tool calls in flight that will leave a task behind, by tool call id. */
+  calls: string[]
+  /** The wakeups the last `Stop` reported (cron, /loop): they fire in this process alone. */
+  wakeups: number
+  /** The switch an SDK session waits to carry out, so a reload does not forget it. */
+  next: { to: string; reason: Handoff['reason'] } | null
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'quota-rotate': {
       snapshot: Snapshot
       registry: Record<string, RegistryAccount>
+      work: Work
     }
   }
 }
