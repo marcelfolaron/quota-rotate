@@ -158,11 +158,13 @@ talks to it over stdin and stdout. It can use `cr` as its Claude executable. The
 sees the flag and works differently, because only that program can start a session
 properly: it gives each new claude its MCP servers, hooks and permission prompts.
 
-- The launcher picks the account, then **becomes** claude (`exec`) with the arguments
-  exactly as given. There is one process, one launch and no handoff loop. Exit status,
-  signals, stdin and stdout are claude's own; the launcher writes to stderr only.
+- The launcher becomes a small relay (`scripts/relay.mjs`, about 15 MB) that starts claude
+  as its child, with the arguments exactly as given. It passes the host's lines on to
+  claude's stdin. claude writes to the host's stdout itself. The host's signals reach
+  claude, and claude's exit status reaches the host. When the relay is killed, claude's
+  stdin ends and claude ends too.
 - When the account runs out, the mod waits until nothing runs. It then sends the host one
-  `ui_log` line and ends the process (exit status 143). It sends no prompt of its own.
+  `ui_log` line and ends the process.
   - At the switch threshold, and at a switch that you asked for, "nothing" is: no turn, no
     agent, no background command, no watch (`Monitor`), no other background task and no
     scheduled wakeup.
@@ -185,15 +187,27 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
   plugin holds up the hooks worker for 20 seconds and Claude Code replaces it. The new copy
   reads the record, so it still waits for a watch or a background command that it did not
   see start. Whether a turn runs it also asks Claude Code itself, right before the end.
-- The host starts claude again for its next turn, with its own `--resume`. The launcher
-  puts that session on the account the mod noted for it
+- After a **hard limit** the relay starts claude again at once under the noted account, with
+  `--resume`, on the same stdin and stdout. The host sees no exit. The relay tells the new
+  claude what the host told the old one: the `initialize` request (MCP servers, hooks,
+  system prompt) and the last of each setting the host changed (permission mode, model,
+  flag settings, MCP servers). The mod then asks the model once to go on. The turn that hit
+  the limit stays failed; the work goes on in a turn of claude's own.
+  `QUOTA_ROTATE_RESUME_PROMPT` changes the text.
+- An account whose limit cut the work gets it once. When every account had its try, the
+  session stays on the limit message. A turn that ends well, or a prompt of the host, makes
+  every account count again.
+- What the host sends while claude ends waits in the relay and goes to the next claude. A
+  prompt of the host, or a stop, takes the place of the mod's own request.
+- After a switch **at the threshold**, or one that you asked for, nothing was cut: the host
+  sees the exit (status 143) and starts claude again for its next turn. The launcher puts
+  the session on the account the mod noted for it
   (`~/.claude-accounts/sdk-next/<session>.json`, valid for one hour), else on the emptiest.
-- A turn that hit the limit stays failed, with its reset time. The host or the person
-  decides whether to send it again.
+  This is also what happens after a hard limit when the arguments name no session id.
 - With `--account`, or when only the output is stream-json or `-p` is given, the mod never ends the session.
 
-The host must treat an exit between turns as normal and resume the session. A prompt that
-it sends in the moment claude ends fails with the exit; it has to be sent again.
+The host must treat an exit between turns as normal and resume the session. It must also
+take a turn that it did not start, as it does when a watch reports something.
 
 When a plugin holds up the hooks worker, the hooks of those 20 seconds are lost. For a
 background command and a watch the process list makes up for it: a start that was lost is
@@ -207,7 +221,7 @@ session ends. It does not hold a hard limit back.
 
 What the mod decided at a switch is in `~/.claude-accounts/sdk-log/<session>.jsonl`, one
 line per step: the limit it heard and from where, the switch, what it waits for, and the
-end. Each line carries what the record held at that moment.
+end, and that the session goes on. Each line carries what the record held at that moment.
 
 ## Accounts on disk
 

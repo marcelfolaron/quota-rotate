@@ -73,6 +73,12 @@ type Host = {
   shellsAtEnd?: string
   /** True once the script that ends the session sent its signal. */
   ended: boolean
+  /** While set, the write of an SDK session's note waits for it. */
+  noteGate?: Promise<void>
+  /** The prompts the mod submitted. */
+  prompts: string[]
+  /** The signals the mod sent to the relay, in order. */
+  relaySignals: () => string[]
   /** The lines the mod added to the session's decision log. */
   decisions: () => { what: string; [key: string]: unknown }[]
   /** True once the mod ran the script that sends SIGTERM to the session, and the script sent it. */
@@ -104,6 +110,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     callsDuring: [],
     shells: '',
     ended: false,
+    prompts: [],
+    relaySignals: () => state.runs.filter(argv => argv[0] === 'kill').map(argv => `${argv[1]} ${argv[2]}`),
     decisions: () =>
       state.runs.filter(argv => argv[0] === 'sh' && String(argv[4] ?? '').includes('/sdk-log/')).map(argv => JSON.parse(argv[5]!) as { what: string }),
     isEnded: () => state.ended,
@@ -128,7 +136,8 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: text }
   })
-  on('fs.write', (_, e) => {
+  on('fs.write', async (_, e) => {
+    if (e.path.includes('/sdk-next/')) await state.noteGate
     state.files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -210,7 +219,10 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
   })
   on('classic.PostToolUseFailure', () => ({}) as never)
   on('classic.PostToolUse', () => ({}) as never)
-  on('prompt.submit', (_, e) => ({ text: e.text }) as never)
+  on('prompt.submit', (_, e) => {
+    if (e.origin?.kind === 'plugin') state.prompts.push(e.text)
+    return { text: e.text } as never
+  })
   on('ui.toast', (_, e) => {
     state.toasts.push(e.text)
     return { value: undefined }
@@ -767,6 +779,115 @@ describe('under an SDK host', () => {
     await clock.advance(5_000)
     expect(h.runs.filter(argv => argv[2] === END_SESSION_SCRIPT).length).toBe(1)
     expect(h.decisions().filter(line => line.what === 'ends').length).toBe(1)
+  })
+
+  // Under the relay (scripts/relay.mjs), which starts claude again after a hard limit.
+  const RELAY_ENV = { ...SDK_ENV, QUOTA_ROTATE_RELAY_PID: '55' }
+  const CONTINUE_ENV = { ...RELAY_ENV, QUOTA_ROTATE_CONTINUE: 'n1', QUOTA_ROTATE_CONTINUE_PROMPT: 'Go on.', QUOTA_ROTATE_TRIED: 'personal' }
+
+  test('the relay holds the lines of its host before the checks, and the note names the account that was tried', async ($, on) => {
+    const h = host(on, RELAY_ENV, files())
+    h.parentPid = '55'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(h.relaySignals()).toEqual(['-USR1 55'])
+    const at = (test: (argv: string[]) => boolean) => h.runs.findLastIndex(test)
+    expect(at(argv => argv[0] === 'kill')).toBeLessThan(at(argv => argv[2] === TOOL_SHELLS_SCRIPT))
+    expect((noted(h) as Handoff).tried).toEqual(['work'])
+    // It did not end after all: the host is heard again.
+    await clock.advance(10_000)
+    expect(h.relaySignals()).toEqual(['-USR1 55', '-USR2 55'])
+  })
+
+  for (const order of ['the row first', 'the reading first']) {
+    test(`a limit and a full reading that come at one moment are a hard limit: ${order}`, async ($, on) => {
+      const h = host(on, RELAY_ENV, files())
+      h.parentPid = '55'
+      const clock = mock.clock(on, { now: NOW })
+      await $.session.start(SDK_START)
+      await $.turn.start({ text: 'go', turnId: 't1' })
+      let open = () => {}
+      h.noteGate = new Promise(resolve => (open = resolve))
+      const both = [() => $.session.append(LIMIT_ROW) as Promise<unknown>, () => $.session.measure(measure(100)) as Promise<unknown>]
+      if (order === 'the reading first') both.reverse()
+      const first = both[0]!()
+      await clock.advance(1)
+      const second = both[1]!()
+      await clock.advance(1)
+      open()
+      await Promise.all([first, second])
+      await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+      await clock.advance(800)
+      expect(h.isEnded()).toBe(true)
+      expect(noted(h)?.reason).toBe('rate_limit')
+    })
+  }
+
+  test('an end that is held back lets the lines of the host through again', async ($, on) => {
+    const h = host(on, RELAY_ENV, files())
+    h.parentPid = '55'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    h.shellsAtEnd = '4711 command\n'
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(false)
+    expect(h.relaySignals()).toEqual(['-USR1 55', '-USR2 55'])
+  })
+
+  test('after a switch at a hard limit the mod asks the model to go on, once for that switch', async ($, on) => {
+    const h = host(on, CONTINUE_ENV, files())
+    h.parentPid = '55'
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    expect(h.prompts).toEqual(['Go on.'])
+    // The mod loaded again in the same claude reads the same environment.
+    await $.session.start(SDK_START)
+    expect(h.prompts).toEqual(['Go on.'])
+  })
+
+  test('without a switch, or below the session that was switched, nothing is asked', async ($, on) => {
+    const h = host(on, { ...CONTINUE_ENV, QUOTA_ROTATE_CONTINUE: '' }, files())
+    h.parentPid = '55'
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    expect(h.prompts).toEqual([])
+  })
+
+  test('a claude below the session inherits the variables and asks nothing', async ($, on) => {
+    const h = host(on, CONTINUE_ENV, files())
+    h.parentPid = '99'
+    mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    expect(h.prompts).toEqual([])
+  })
+
+  test('the work is not sent back to an account whose limit cut it, until a turn ends well or a person writes', async ($, on) => {
+    const h = host(on, CONTINUE_ENV, files())
+    h.parentPid = '55'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    const limited = async (turnId: string) => {
+      await $.turn.start({ text: 'go', turnId })
+      await $.session.append(LIMIT_ROW)
+      await $.turn.complete({ ...turnDone(turnId), answer: '', reason: 'error' as const })
+      await clock.advance(800)
+    }
+    // The other account shows 10% and is out all the same: its limit cut this work.
+    await limited('t1')
+    expect(h.isEnded()).toBe(false)
+    expect(noted(h)).toBeUndefined()
+    await $.prompt.submit({ text: 'try again', origin: { kind: 'unclassified' } } as never)
+    await limited('t2')
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)?.to).toBe('personal')
   })
 
   test('a limit that leaves the windows under the threshold is heard from its row alone; an answer that quotes it is not', async ($, on) => {

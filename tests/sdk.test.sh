@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# claude-rotate started by a program over stream-json (the Agent SDK): it becomes claude, once,
-# with the arguments, stdin, stdout, exit status and signals exactly the host's and claude's own.
+# claude-rotate started by a program over stream-json (the Agent SDK): it runs claude, once, with the
+# arguments, stdin, stdout, exit status and signals exactly the host's and claude's own. For a second
+# claude after a hard limit see relay.test.sh.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 echo "sdk"
 
@@ -17,7 +18,7 @@ case "$1" in -p) cat >"$FAKE_CLAUDE_DIR/probe-stdin" ;; esac
 "$FAKE_CLAUDE_DIR/claude-base" "$@"; status=$?
 case "$1" in auth | -p | mcp) exit "$status" ;; esac
 echo "$$" >"$FAKE_CLAUDE_DIR/pid"
-echo "SDK_PID=${QUOTA_ROTATE_SDK_PID-<unset>} PID=$$" >>"$FAKE_CLAUDE_DIR/sdk.log"
+echo "SDK_PID=${QUOTA_ROTATE_SDK_PID-<unset>} PID=$$ RELAY=${QUOTA_ROTATE_RELAY_PID-<unset>} PARENT=$PPID" >>"$FAKE_CLAUDE_DIR/sdk.log"
 if [ -n "${FAKE_HANG:-}" ]; then exec sleep 30; fi
 while IFS= read -r line; do printf '{"echo":%s}\n' "$line"; done
 exit "$status"
@@ -48,11 +49,12 @@ scenario "exit 0"
 bash "$ROTATE" "${SDK[@]}" --resume "$SID" --model opus </dev/null >/dev/null 2>&1
 assert_eq "ARGV: [--output-format] [stream-json] [--verbose] [--input-format] [stream-json] [--resume] [$SID] [--model] [opus]" "$(launch_n 1)" "argv" && ok
 
-begin "the mod is told claude's own PID, which is the launcher's"
+begin "the mod is told claude's own PID; the host's child is the relay, and claude its child"
 world; register default 5; sdk_claude
 bash "$ROTATE" "${SDK[@]}" </dev/null >/dev/null 2>&1 & launcher=$!
 wait "$launcher"
-assert_eq "SDK_PID=$launcher PID=$launcher" "$(cat "$FAKE/sdk.log")" && ok
+own="$(cat "$FAKE/pid")"
+assert_eq "SDK_PID=$own PID=$own RELAY=$launcher PARENT=$launcher" "$(cat "$FAKE/sdk.log")" && ok
 
 begin "an error exit reaches the host, with no second launch"
 world; register default 5; sdk_claude

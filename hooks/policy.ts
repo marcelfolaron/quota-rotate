@@ -354,6 +354,25 @@ export function isSdkSession(offered: string, ownPid: string): boolean {
   return /^\d+$/.test(offered) && offered === ownPid.trim()
 }
 
+/** The argv that signals the relay between the host and this claude (scripts/relay.mjs): `hold` its host's lines, or `release` them. */
+export function relaySignalArgv(relayPid: number, what: 'hold' | 'release'): string[] {
+  return ['kill', what === 'hold' ? '-USR1' : '-USR2', String(relayPid)]
+}
+
+/** The relay's PID when `offered` (QUOTA_ROTATE_RELAY_PID) started this very claude; `parentPid` is PARENT_PID_SCRIPT's output. */
+export function ownRelayPid(offered: string | undefined, parentPid: string): number | undefined {
+  return offered !== undefined && /^\d+$/.test(offered) && offered === parentPid.trim() ? Number(offered) : undefined
+}
+
+/**
+ * The registry without the accounts in `tried`: a limit of theirs cut the work that is to go on. A
+ * reading can still show headroom there (an organization's spend limit is no window), and the session
+ * would go back and forth between two of them with nobody watching.
+ */
+export function withoutTried(registry: Record<string, RegistryAccount>, tried: readonly string[]): Record<string, RegistryAccount> {
+  return Object.fromEntries(Object.entries(registry).map(([name, account]) => [name, tried.includes(name) ? { ...account, enabled: false } : account]))
+}
+
 /** How long the account noted for an SDK session counts: as long as a reading is trusted for a switch. */
 export const SDK_NEXT_MS = 3_600_000
 

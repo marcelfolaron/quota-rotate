@@ -8,8 +8,9 @@
 #   claude-rotate -r <id|name>        resume that session
 #   claude-rotate --continue          most recent session in this directory
 #
-# Started by a program over stream-json (the Agent SDK), it picks the account and then
-# becomes claude, with the arguments as given: that program owns every restart.
+# Started by a program over stream-json (the Agent SDK), it becomes a relay (relay.mjs)
+# that runs claude with the arguments as given, and runs it once more under the next
+# account when a usage limit cut a turn. Every other restart is that program's own.
 #
 # Accounts live under ~/.claude-accounts/<name>/ (see quota-accounts). The
 # account named "default" is ~/.claude itself.
@@ -28,12 +29,19 @@ RESUME_PROMPT="${QUOTA_ROTATE_RESUME_PROMPT:-The account was switched because of
 
 case "${1:-}" in
   -h|--help)
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
 esac
 
 require_node
+
+# relay.mjs starts claude through this very script; see launch_once.
+is_under_relay=""
+if [ "${1:-}" = "--under-relay" ]; then
+  is_under_relay=1
+  shift
+fi
 
 account=""
 if [ "${1:-}" = "--account" ]; then
@@ -43,9 +51,14 @@ fi
 
 # A host that speaks stream-json has claude's stdin and stdout, and tells each claude it starts
 # about its MCP servers, hooks and permission prompts. A second claude behind the same pipes
-# would know none of that, so there is no handoff loop for it: see launch_once. Nor for a -p
-# run: it ends by itself, and a relaunch would run its prompt a second time.
+# knows that only when somebody tells it again, which relay.mjs does, so there is no handoff loop
+# for it here: see launch_once. Nor for a -p run: it ends by itself, and a relaunch would run its
+# prompt a second time.
 host_mode="$(single_launch_mode "$@")"
+# Not under a named account: that session never switches. The relay reads the host's stdin from here on.
+if [ "$host_mode" = "stream" ] && [ -z "$account" ] && [ -z "$is_under_relay" ]; then
+  exec node "$HERE/relay.mjs" "$HERE/claude-rotate" "$@"
+fi
 if [ -n "$host_mode" ]; then
   # A host writes to stdin at once, and -p reads its prompt there. Nothing the launcher runs before claude may read it.
   if (exec 3<&0) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
@@ -135,12 +148,13 @@ require_config_dir() { # require_config_dir <name>: sets dir
 }
 
 # Picks the account and becomes claude, with the arguments exactly as given. One claude
-# per launch, never a second one: the host sees claude's own output, exit status and signals,
-# and a signal to this PID reaches claude. (A launcher in between dies of it and leaves claude
-# running, while the host resumes the same thread in another.)
+# per launch, never a second one: whoever started this sees claude's own output, exit status and
+# signals, and a signal to this PID reaches claude. For an SDK host that is relay.mjs, which passes
+# the host's signals on; killed itself, it leaves no claude running, because claude's stdin ends.
 #
 # QUOTA_ROTATE_SDK_PID tells the mod it may end this claude, once idle, when the account runs
-# out; the host then starts the next one, through here, for its next turn. Not when the account
+# out. After a hard limit the relay starts the next one through here; else the host does, for its
+# next turn. QUOTA_ROTATE_RELAY_PID names the relay, for the mod's signals. Not when the account
 # was named (--account): the next launch would come back to it. Not for a run whose prompt is
 # in the arguments either: it ends by itself.
 launch_once() {
@@ -161,6 +175,9 @@ launch_once() {
   if [ "$account" != "default" ]; then config_env=("CLAUDE_CONFIG_DIR=$dir"); fi
   if [ -z "$pinned" ] && [ "$host_mode" = "stream" ]; then sdk_env=("QUOTA_ROTATE_SDK_PID=$$"); fi
   echo "claude-rotate: launching as $account$([ "$host_mode" != "stream" ] || echo " for an SDK host")" >&2
+  [ -n "$is_under_relay" ] || unset QUOTA_ROTATE_RELAY_PID QUOTA_ROTATE_CONTINUE QUOTA_ROTATE_TRIED
+  # The mod sends it: it knows whether this process asked already.
+  if [ -n "${QUOTA_ROTATE_CONTINUE:-}" ]; then sdk_env+=("QUOTA_ROTATE_CONTINUE_PROMPT=$RESUME_PROMPT"); fi
   exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_CODE_PLUGIN_DIRS -u QUOTA_ROTATE_HANDOFF -u QUOTA_ROTATE_SDK_PID \
     ${config_env[@]+"${config_env[@]}"} ${load_env[@]+"${load_env[@]}"} ${sdk_env[@]+"${sdk_env[@]}"} \
     QUOTA_ROTATE_ACCOUNT="$account" "$CLAUDE" ${native[@]+"${native[@]}"} <&3 3<&-
