@@ -18,7 +18,7 @@
 //
 // Plain JavaScript: one of these runs beside every claude, and type stripping costs memory.
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { constants } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -201,4 +201,5 @@ function main(launcher, args) {
   start(launcher, args)
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) main(process.argv[2], process.argv.slice(3))
+// Node resolves links in its own URL and not in argv: a plugin folder is often reached through one.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main(process.argv[2], process.argv.slice(3))
