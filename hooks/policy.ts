@@ -1,7 +1,7 @@
 // Pure decisions: which account has headroom, how a reading ages, how a row is drawn,
 // what the mod runs on the host. Nothing here touches `$`, so `claude plugin test`
 // checks it without a session.
-import type { AccountUsage, Handoff, RegistryAccount, Snapshot, UsageWindow, Work } from '../types'
+import type { AccountUsage, Handoff, JobKind, RegistryAccount, Snapshot, UsageWindow, Work } from '../types'
 
 export const PLUGIN_NAME = 'quota-rotate'
 export const BASE_DIR_NAME = '.claude-accounts'
@@ -232,21 +232,84 @@ export function probeArgv(
 }
 
 /**
+ * Shell text that lists the tool shells of process `$1`. Claude Code runs every Bash and Monitor
+ * command in a child shell whose command line sources a shell snapshot. One line for each:
+ * `<pid> watch` when its output is a socket or a pipe back to claude (a Monitor), `<pid> command`
+ * when it is a file (a background command) or cannot be read, and `0 unreadable` when the process
+ * list itself cannot be read. awk joins the mark from two parts, so the command line of the shell
+ * that runs this text does not carry it.
+ */
+const TOOL_SHELLS_FN = [
+  'tool_shells() {',
+  '  list="$(ps -A -o pid= -o ppid= -o args= 2>/dev/null)"',
+  '  if [ -z "$list" ]; then echo "0 unreadable"; return 0; fi',
+  "  printf '%s\\n' \"$list\" | awk -v p=\"$1\" -v a=\"shell-snapshots/snap\" -v b=\"shot-\" '$2 == p && index($0, a b) > 0 { print $1 }' | while read -r pid; do",
+  '    kind=command',
+  '    if [ -e "/proc/$pid/fd/1" ]; then out="$(readlink "/proc/$pid/fd/1" 2>/dev/null)"',
+  "    elif command -v lsof >/dev/null 2>&1; then out=\"$(lsof -a -p \"$pid\" -d 1 -Ft 2>/dev/null | sed -n 's/^t//p' | head -n 1)\"",
+  '    else out=""; fi',
+  '    case "$out" in unix|PIPE|FIFO|socket:*|pipe:*) kind=watch ;; esac',
+  '    if kill -0 "$pid" 2>/dev/null; then echo "$pid $kind"; fi',
+  '  done',
+  '}',
+].join('\n')
+
+/** Prints the tool shells of the Claude Code process this mod runs in: `$.process.run` spawns the shell straight from it. */
+export const TOOL_SHELLS_SCRIPT = [TOOL_SHELLS_FN, 'tool_shells "$PPID"'].join('\n')
+
+export function toolShellsArgv(): string[] {
+  return ['sh', '-c', TOOL_SHELLS_SCRIPT]
+}
+
+/** The tool shells that run in a session: background commands, and watches (Monitor). */
+export type ToolShells = { commands: number; watches: number }
+
+/** What TOOL_SHELLS_SCRIPT printed, counted; undefined when the list could not be read. */
+export function parseToolShells(stdout: string): ToolShells | undefined {
+  const shells: ToolShells = { commands: 0, watches: 0 }
+  for (const line of stdout.split('\n')) {
+    if (line.trim() === '') continue
+    const match = /^\s*\d+ (command|watch|unreadable)\s*$/.exec(line)
+    if (match === null || match[1] === 'unreadable') return undefined
+    if (match[1] === 'watch') shells.watches += 1
+    else shells.commands += 1
+  }
+  return shells
+}
+
+/** Which tool shells hold an SDK session's end back: `all` of them, background `commands` alone, or `none`. */
+export type EndHold = 'all' | 'commands' | 'none'
+
+/** END_SESSION_SCRIPT's exit code when a tool shell holds the end back: no signal was sent. */
+export const END_HELD_EXIT = 4
+
+/**
  * The shell script that ends the Claude Code process this mod runs in. `$.process.run` spawns the
  * shell straight from that process, so its parent is the session; the name is checked first so a
  * host that spawns through a helper is never signalled. SIGTERM ends the session (`session.end`
  * with reason `other`); the launcher then reads the handoff file and relaunches.
+ *
+ * `$1` is an EndHold. The same shell that sends the signal looks for the tool shells first, so no
+ * command starts between the check and the signal, and the check needs nothing the mod recorded: on
+ * some accounts Claude Code raises no classic event, and a record can be lost. Held back, it prints
+ * the count and exits END_HELD_EXIT. A process list that cannot be read holds it back too.
  */
 export const END_SESSION_SCRIPT = [
+  TOOL_SHELLS_FN,
   'parent="$(ps -o command= -p "$PPID" 2>/dev/null)"',
   'case "$parent" in',
-  '  *claude*) kill -TERM "$PPID" ;;',
+  '  *claude*) ;;',
   '  *) echo "parent $PPID is not claude: $parent" >&2; exit 3 ;;',
   'esac',
+  'if [ "${1:-none}" != none ]; then',
+  "  held=\"$(tool_shells \"$PPID\" | awk -v hold=\"$1\" '$2 == \"command\" || $2 == \"unreadable\" || (hold == \"all\" && $2 == \"watch\") { n++ } END { print n + 0 }')\"",
+  `  if [ "$held" != 0 ]; then echo "held $held"; exit ${END_HELD_EXIT}; fi`,
+  'fi',
+  'kill -TERM "$PPID"',
 ].join('\n')
 
-export function endSessionArgv(): string[] {
-  return ['sh', '-c', END_SESSION_SCRIPT]
+export function endSessionArgv(hold: EndHold = 'none'): string[] {
+  return ['sh', '-c', END_SESSION_SCRIPT, 'sh', hold]
 }
 
 /**
@@ -303,6 +366,14 @@ export function sdkNextPath(baseDir: string, sessionId: string): string | undefi
   return /^[0-9A-Za-z-]+$/.test(sessionId) ? `${baseDir}/sdk-next/${sessionId}.json` : undefined
 }
 
+/**
+ * Where an SDK session's switch decisions are logged, one JSON line each: the reason a process was
+ * ended, or was not, is in no other record. Undefined for anything but a plain session id.
+ */
+export function sdkLogPath(baseDir: string, sessionId: string): string | undefined {
+  return /^[0-9A-Za-z-]+$/.test(sessionId) ? `${baseDir}/sdk-log/${sessionId}.jsonl` : undefined
+}
+
 /** True while that note still holds: recent, for this session, and its account is enabled and below the threshold. */
 export function isUsableNext(
   next: Handoff,
@@ -338,11 +409,74 @@ export function leavesWork(toolName: string, input: unknown): boolean {
   return (isBackground && toolName !== 'Agent') || LEAVES_WORK.has(toolName)
 }
 
-/** The id of the background task a tool call left running, `''` when it started one without naming it, else undefined. */
+/** What a tool call leaves behind, for the question of what a switch waits for. */
+export function jobKindOf(toolName: string): JobKind {
+  if (toolName === 'Monitor') return 'watch'
+  if (toolName === 'CronCreate' || toolName === 'ScheduleWakeup') return 'wakeup'
+  // A Bash call that left a task behind: asked for (run_in_background), or moved there by Claude Code.
+  return toolName === 'Bash' ? 'command' : 'other'
+}
+
+/** The same for a task as a `Stop` lists it, by its type label. */
+export function jobKindOfTask(type: string): JobKind {
+  if (type === 'shell') return 'command'
+  return type === 'monitor' ? 'watch' : 'other'
+}
+
+/**
+ * The id of the background task a tool call left running, `''` when it started one without naming it,
+ * else undefined. A background command names it `backgroundTaskId`, a watch `taskId`.
+ */
 export function startedTaskId(toolName: string, input: unknown, response: unknown): string | undefined {
-  const id = (response as { backgroundTaskId?: unknown } | null | undefined)?.backgroundTaskId
+  const named = response as { backgroundTaskId?: unknown; taskId?: unknown } | null | undefined
+  const id = named?.backgroundTaskId
   if (typeof id === 'string' && id !== '') return id
-  return leavesWork(toolName, input) ? '' : undefined
+  if (!leavesWork(toolName, input)) return undefined
+  return typeof named?.taskId === 'string' ? named.taskId : ''
+}
+
+/**
+ * How many recorded jobs hold a switch back (the wakeups a `Stop` counted are asked for apart). At a
+ * hard limit (`isHard`) a watch and a scheduled wakeup do not: the account answers nothing they
+ * bring, and a resumed session is told that they stopped. Where the process list was seen to show
+ * this session's tool shells (`seesShells`), it answers for commands and watches, and the record
+ * for the rest: a record alone can keep a job that ended.
+ */
+export function heldJobs(work: Work, isHard: boolean, seesShells: boolean): number {
+  const holds = (kind: JobKind | undefined): boolean => {
+    if (isHard && (kind === 'watch' || kind === 'wakeup')) return false
+    if (seesShells && (kind === 'command' || kind === 'watch')) return false
+    return true
+  }
+  const started = work.started.filter(task => holds(task.kind)).length
+  const background = work.background.filter(
+    task => (task.status === 'running' || task.status === 'pending') && holds(jobKindOfTask(task.type)),
+  ).length
+  return started + background
+}
+
+/** True when `text` is what Claude Code says at a usage limit: of a window, a model, or an organization's spend. */
+export function isLimitMessage(text: string | undefined): boolean {
+  return /\bhit your\b[^\n]{0,80}\blimit\b/i.test(text ?? '')
+}
+
+/**
+ * The limit message in a row Claude Code adds to the conversation, else undefined. It adds the message
+ * as a response of the model `<synthetic>`; a real answer that quotes the sentence names a real model.
+ * This is how a mod hears of a limit on an account where `StopFailure` is not raised.
+ */
+export function limitTextOf(row: {
+  door?: unknown
+  origin?: { kind?: unknown; model?: unknown } | null
+  message?: { content?: unknown } | null
+}): string | undefined {
+  if (row.door !== 'response' || row.origin?.kind !== 'model' || row.origin.model !== '<synthetic>') return undefined
+  const content = row.message?.content
+  if (!Array.isArray(content)) return undefined
+  const text = content
+    .map(block => ((block as { type?: unknown; text?: unknown } | null)?.type === 'text' ? String((block as { text?: unknown }).text ?? '') : ''))
+    .join('')
+  return isLimitMessage(text) ? text : undefined
 }
 
 /** What a session knows when nothing ran in it yet. */
