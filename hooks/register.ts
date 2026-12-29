@@ -35,7 +35,9 @@ import {
   isSdkSession,
   isStale,
   leavesWork,
+  limitedModelOf,
   matchAccount,
+  modelLimitUntil,
   NO_WORK,
   ownPidArgv,
   ownsHandoff,
@@ -129,7 +131,7 @@ let takenTurn = ''
 /** Whether `session.start` told this copy who it is. After a reload other events can come before that. */
 let isStarted = false
 /** A usage limit that came before that; decided once it did. */
-let isLimitMissed = false
+let missedLimit: { message: string | undefined } | undefined
 /** Characters the last main turn put out: they set how long an SDK session waits before it ends. */
 let outputLength = 0
 /** Counts main turns begun: an SDK session's end, scheduled at one count, is off once another turn began. */
@@ -178,19 +180,28 @@ async function refreshSnapshot($: EngineInterface): Promise<Snapshot> {
 }
 
 /** Writes this account's reading: temp file then rename, so a reader never sees a torn file. */
-async function record($: EngineInterface, limits: readonly SessionRateLimit[]): Promise<void> {
+async function record(
+  $: EngineInterface,
+  limits: readonly SessionRateLimit[],
+  limited: Record<string, string> = {},
+): Promise<void> {
   const windows: AccountUsage['windows'] = {}
   for (const limit of limits) {
     windows[limit.kind] = limit.resetsAt === undefined
       ? { percentUsed: limit.percentUsed }
       : { percentUsed: limit.percentUsed, resetsAt: limit.resetsAt }
   }
+  // Another session of this account can have noted a model limit since: the file has it, this one's memory may not.
+  const nowMs = await $.clock.now()
+  const known = parseJson<AccountUsage>((await readIfExists($, `${usageDir()}/${identity.me}.json`)) ?? '')?.exhaustedModels
+  const exhausted = Object.entries({ ...known, ...limited }).filter(([, until]) => Date.parse(until) > nowMs)
   const reading: AccountUsage = {
     version: 1,
     account: identity.me,
     configDir: identity.configDir,
-    observedAt: new Date(await $.clock.now()).toISOString(),
+    observedAt: new Date(nowMs).toISOString(),
     windows,
+    ...(exhausted.length > 0 ? { exhaustedModels: Object.fromEntries(exhausted) } : {}),
     sessionId: await $.session.id(),
   }
   const final = `${usageDir()}/${identity.me}.json`
@@ -557,6 +568,31 @@ async function keepSwitch($: EngineInterface): Promise<void> {
   await changeWork($, current => ({ ...current, next }))
 }
 
+/** The session's model, or undefined where it cannot be read: then every account is a candidate. */
+async function sessionModel($: EngineInterface): Promise<string | undefined> {
+  try {
+    return await $.session.model()
+  } catch {
+    return undefined
+  }
+}
+
+/** Notes on this account's reading that it is out of the model the limit message names, so no session is sent back to it. */
+async function noteModelLimit($: EngineInterface, message: string | undefined): Promise<void> {
+  const family = limitedModelOf(message)
+  if (family === undefined) return
+  const mine = (await read($, snapshot))[identity.me]
+  const limits = Object.entries(mine?.windows ?? {}).map(([kind, window]) => ({ kind, ...window }))
+  await record($, limits, { [family]: modelLimitUntil(mine, await $.clock.now()) })
+}
+
+/** A turn failed on a usage limit: `message` is what Claude Code said about it. */
+async function meetLimit($: EngineInterface, message: string | undefined): Promise<void> {
+  await refreshSnapshot($)
+  await noteModelLimit($, message)
+  await maybeSwitch($, 'rate_limit', true)
+}
+
 async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForced: boolean): Promise<void> {
   if (identity.isProbe) return
   let nowMs = await $.clock.now()
@@ -571,13 +607,14 @@ async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForc
     return
   }
   const accounts = await read($, registry)
-  let to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt)
+  const model = await sessionModel($)
+  let to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
   // A target chosen on a stale or missing reading is checked first: a probe is 5 s, a wrong handoff is a loop.
   if (to !== undefined && isStale(snap[to], nowMs, PROBE_BEFORE_SWITCH_MS)) {
     await probe($, to)
     nowMs = await $.clock.now()
     snap = await read($, snapshot)
-    to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt)
+    to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
   }
   if (to === undefined) {
     if (nowMs - lastNagAt > NAG_MS) {
@@ -636,7 +673,7 @@ export const register: Register = (on, options) => {
   isWorkLoaded = false
   takenTurn = ''
   isStarted = false
-  isLimitMissed = false
+  missedLimit = undefined
   outputLength = 0
   turnCount = 0
   endingAt = undefined
@@ -732,9 +769,10 @@ export const register: Register = (on, options) => {
       ].join(' · '),
     )
     if (e.isInteractive) void $.ui.open({ id: PANE, title: 'Quota' })
-    if (isLimitMissed) {
-      isLimitMissed = false
-      await maybeSwitch($, 'rate_limit', true)
+    if (missedLimit !== undefined) {
+      const { message } = missedLimit
+      missedLimit = undefined
+      await meetLimit($, message)
     }
     return next(e)
   })
@@ -754,7 +792,8 @@ export const register: Register = (on, options) => {
     const snap = await refreshSnapshot($)
     const accounts = await read($, registry)
     const wanted = e.args.trim()
-    const to = wanted || pickNext(snap, accounts, identity.me, nowMs, identity.switchAt)
+    const model = await sessionModel($)
+    const to = wanted || pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
     if (to === undefined) return { text: 'No other account has headroom.' }
     if (to === identity.me) return { text: `This session already runs as ${to}.` }
     if (wanted && !(wanted in accounts) && !(wanted in snap)) return { text: `Unknown account ${wanted}.` }
@@ -898,12 +937,12 @@ export const register: Register = (on, options) => {
   })
 
   on('classic.StopFailure', { error: 'rate_limit' }, async ($, e, next) => {
+    const message = e.last_assistant_message ?? e.error_details
     if (!isStarted) {
-      isLimitMissed = true
+      missedLimit = { message }
       return next(e)
     }
-    await refreshSnapshot($)
-    await maybeSwitch($, 'rate_limit', true)
+    await meetLimit($, message)
     return next(e)
   })
 
@@ -919,8 +958,9 @@ export const register: Register = (on, options) => {
     const accounts = await read($, registry)
     const names = [...new Set([identity.me, ...Object.keys(accounts), ...Object.keys(snap)])]
     const isRegistered = (name: string) => Object.keys(accounts).length === 0 || name in accounts
-    const candidates = rankCandidates(snap, accounts, identity.me, nowMs)
-    const next = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt)
+    const model = await sessionModel($)
+    const candidates = rankCandidates(snap, accounts, identity.me, nowMs, model)
+    const next = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
     const width = Math.max(6, Math.min(20, (e.props.bodyColumns ?? 60) - 40))
     const nameWidth = Math.max(8, ...names.map(n => n.length))
     const busy = pending !== undefined ? await busyWith($, pending.reason !== 'threshold') : undefined

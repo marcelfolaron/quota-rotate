@@ -20,6 +20,9 @@ import {
   pickNext,
   probeArgv,
   probeVerdict,
+  isOutOfModel,
+  limitedModelOf,
+  modelLimitUntil,
   rankCandidates,
   sdkNextPath,
   startedTaskId,
@@ -70,6 +73,30 @@ describe('picking the next account', () => {
     const ranked = rankCandidates(snapshot, REGISTRY, 'work', NOW)
     expect(ranked.map(c => c.account)).toEqual(['spare', 'personal'])
     expect(pickNext(snapshot, REGISTRY, 'work', NOW, 95)).toBe('spare')
+  })
+
+  test('an account that is out of the session\'s model is no candidate until that limit resets', async () => {
+    const spent = (until: string) => ({ ...reading('spare', { five_hour: { percentUsed: 1, resetsAt: LATER } }), exhaustedModels: { fable: until } })
+    const personal = reading('personal', { five_hour: { percentUsed: 40, resetsAt: LATER } })
+    const next = (spare: AccountUsage, model?: string) => pickNext({ personal, spare }, REGISTRY, 'work', NOW, 95, model)
+    expect(next(spent(LATER), 'claude-fable-5-2')).toBe('personal')
+    expect(next(spent(LATER), 'claude-opus-5-6')).toBe('spare')
+    expect(next(spent(EARLIER), 'claude-fable-5-2')).toBe('spare')
+    expect(next(spent(LATER))).toBe('spare')
+    expect(isOutOfModel(undefined, 'claude-fable-5-2', NOW)).toBe(false)
+  })
+
+  test('the limit message names a model family, or none for the account\'s own windows', async () => {
+    expect(limitedModelOf("You've hit your Fable limit · resets Jan 2, 2027 at 1pm (America/New_York)")).toBe('fable')
+    for (const text of ["You've hit your 5-hour limit · resets 3pm", "You've hit your weekly limit · resets 3pm", "You've hit your org's monthly spend limit", '', undefined])
+      expect(limitedModelOf(text)).toBeUndefined()
+  })
+
+  test('a model limit lasts until the weekly window resets, or five hours when that is not known', async () => {
+    expect(modelLimitUntil(reading('work', { seven_day: { percentUsed: 70, resetsAt: LATER } }), NOW)).toBe(LATER)
+    const fallback = new Date(NOW + 5 * 3_600_000).toISOString()
+    expect(modelLimitUntil(reading('work', { seven_day: { percentUsed: 70, resetsAt: EARLIER } }), NOW)).toBe(fallback)
+    expect(modelLimitUntil(undefined, NOW)).toBe(fallback)
   })
 
   test('with a registry, a reading from an unregistered config dir is never a candidate', async () => {

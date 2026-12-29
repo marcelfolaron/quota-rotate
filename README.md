@@ -325,6 +325,16 @@ usage limit; it fails instead.
   at a usage limit to wait for the reset. Under the launcher the threshold handoff
   normally fires first; to be safe set `"autoContinueAtUsageLimit": false` in the shared
   `settings.json`.
+- **Unattended retry mode.** With `CLAUDE_CODE_RETRY_WATCHDOG=1` a turn that meets a usage limit
+  waits for the reset instead of failing, so nothing tells the mod to hand off. cmux sets this in
+  its terminals, with a wait cap of 0 that Claude Code 2.1.358 reads as no cap. The launcher sets
+  `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=1` then, so the turn fails at once and the
+  session moves. A cap above 0 that you set yourself is kept.
+- **Limits of one model.** Claude Code reports no window for a model's own weekly limit (Fable,
+  Opus), so an account can be out of one model with room in its windows. The mod learns it when a
+  turn hits the limit, notes it in the account's usage file until the weekly window resets, and
+  does not move a session on that model there. An account nobody has hit the limit on yet can still
+  be chosen; the session then moves once more.
 - **Tokens outrank logins.** Do not keep `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`
   in your shell: both override every account's login. The launcher unsets them for its run.
 - **Headroom can run out.** When no other account is at least 20 points under the

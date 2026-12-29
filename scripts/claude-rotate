@@ -89,6 +89,15 @@ fi
 # empty one (which keeps the question), is left as it is.
 export CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG="${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-1}"
 
+# In Claude Code's unattended retry mode a turn that meets a usage limit waits for the reset,
+# days away for a weekly one, instead of failing. The mod hears nothing and cannot hand the
+# session off. cmux turns that mode on in its terminals with a cap of 0, which Claude Code
+# (2.1.358) reads as no cap. With the smallest cap the turn fails at once and the handoff
+# follows; retries of an overloaded API stay as they are. A cap you set yourself is kept.
+case "${CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS:-0}" in
+  0) [ -z "${CLAUDE_CODE_RETRY_WATCHDOG:-}" ] || export CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=1 ;;
+esac
+
 # A handoff file is named after the launcher that owns it and removed when that
 # launcher exits; one left by a launcher that is gone (killed, machine rebooted)
 # must not be read by anyone.

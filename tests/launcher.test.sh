@@ -62,6 +62,18 @@ CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= bash "$ROTATE" 2>/dev/null
 assert_contains "$(env_n 1)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= CWD=" &&
 assert_contains "$(env_n 2)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG= CWD=" && ok
 
+begin "unattended retry mode: a usage limit ends the turn at once, unless the caller set a cap"
+world; register default 90; register work 40; register personal 10
+scenario "exit 0" "exit 0" "exit 0" "exit 0"
+CLAUDE_CODE_RETRY_WATCHDOG=1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=0 bash "$ROTATE" 2>/dev/null
+CLAUDE_CODE_RETRY_WATCHDOG=1 bash "$ROTATE" 2>/dev/null
+CLAUDE_CODE_RETRY_WATCHDOG=1 CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=60000 bash "$ROTATE" 2>/dev/null
+bash "$ROTATE" 2>/dev/null
+assert_contains "$(env_n 1)" "LIMIT_WAIT=1" "cap 0" &&
+assert_contains "$(env_n 2)" "LIMIT_WAIT=1" "no cap" &&
+assert_contains "$(env_n 3)" "LIMIT_WAIT=60000" "own cap" &&
+assert_contains "$(env_n 4)" "LIMIT_WAIT=<unset>" "retry mode off" && ok
+
 begin "a threshold handoff resumes without a prompt; a second handoff follows the first"
 world; register default 90; register work 40; register personal 10
 scenario "handoff work sid-1 threshold" "handoff default sid-1 manual" "exit 0"

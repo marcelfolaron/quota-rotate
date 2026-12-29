@@ -14,6 +14,11 @@ export type AccountUsage = {
   observedAt: string
   /** Keyed by window kind: `five_hour`, `seven_day`, ... */
   windows: Record<string, UsageWindow>
+  /**
+   * Models this account has no allowance left for while its windows still show headroom, by family
+   * name (`fable`), each with the ISO 8601 time it resets. Claude Code reports no window for them.
+   */
+  exhaustedModels?: Record<string, string>
   sessionId?: string
 }
 

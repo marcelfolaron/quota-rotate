@@ -6,6 +6,9 @@ import type { AccountUsage, Handoff, RegistryAccount, Snapshot, UsageWindow, Wor
 export const PLUGIN_NAME = 'quota-rotate'
 export const BASE_DIR_NAME = '.claude-accounts'
 export const DEFAULT_ACCOUNT = 'default'
+/** How long an account counts as out of a model when its weekly reset is not known. */
+export const MODEL_LIMIT_RETRY_MS = 5 * 3_600_000
+
 /** Points of headroom the target account must have below the switch threshold to be worth moving to. */
 export const HEADROOM_MARGIN = 20
 
@@ -30,23 +33,47 @@ export function hasReading(usage: AccountUsage | undefined): boolean {
   return usage !== undefined && Object.keys(usage.windows).length > 0
 }
 
+/** The model family a limit message names (`You've hit your Fable limit`), or undefined for any other limit. */
+export function limitedModelOf(message: string | undefined): string | undefined {
+  return /hit your ([A-Z][a-z]+) limit/.exec(message ?? '')?.[1]?.toLowerCase()
+}
+
+/** Whether this account is known to have no allowance left for `model` (a full id, `claude-fable-5-2`). */
+export function isOutOfModel(usage: AccountUsage | undefined, model: string | undefined, nowMs: number): boolean {
+  if (model === undefined) return false
+  return Object.entries(usage?.exhaustedModels ?? {}).some(
+    ([family, until]) => Date.parse(until) > nowMs && model.toLowerCase().includes(family),
+  )
+}
+
+/**
+ * When a model's own weekly allowance resets: with the account's weekly window. With no such reading
+ * the account is tried again after MODEL_LIMIT_RETRY_MS.
+ */
+export function modelLimitUntil(usage: AccountUsage | undefined, nowMs: number): string {
+  const weekly = usage?.windows.seven_day?.resetsAt
+  return weekly !== undefined && Date.parse(weekly) > nowMs ? weekly : new Date(nowMs + MODEL_LIMIT_RETRY_MS).toISOString()
+}
+
 export type Candidate = { account: string; percent: number; isKnown: boolean }
 
 /**
  * Every account but `me`, emptiest first; a known reading outranks a guess at the same percent.
  * With a registry, only registered accounts are candidates: a reading alone (an unregistered
- * config dir that ran the mod) is shown but never switched to.
+ * config dir that ran the mod) is shown but never switched to. An account that is out of `model`
+ * is no candidate: the session would hit the same limit there and come straight back.
  */
 export function rankCandidates(
   snapshot: Snapshot,
   registry: Record<string, RegistryAccount>,
   me: string,
   nowMs: number,
+  model?: string,
 ): Candidate[] {
   const names = new Set(Object.keys(registry).length > 0 ? Object.keys(registry) : Object.keys(snapshot))
   names.delete(me)
   return [...names]
-    .filter(account => registry[account]?.enabled !== false)
+    .filter(account => registry[account]?.enabled !== false && !isOutOfModel(snapshot[account], model, nowMs))
     .map(account => ({
       account,
       percent: bindingPercent(snapshot[account], nowMs),
@@ -65,8 +92,9 @@ export function pickNext(
   me: string,
   nowMs: number,
   switchAt: number,
+  model?: string,
 ): string | undefined {
-  const best = rankCandidates(snapshot, registry, me, nowMs)[0]
+  const best = rankCandidates(snapshot, registry, me, nowMs, model)[0]
   if (best === undefined) return undefined
   if (best.percent > switchAt - HEADROOM_MARGIN) return undefined
   return best.account
