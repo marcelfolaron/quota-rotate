@@ -40,6 +40,9 @@ FAKE
 user() { printf '{"type":"user","message":"%s"}\n' "$1"; }
 two_accounts() { world; register default 5; register work 40; relay_claude; }
 relay_n() { sed -n "$1p" "$FAKE/relay.log"; }
+relay_ran() { [ "$(wc -l <"$FAKE/relay.log" 2>/dev/null || echo 0)" -ge "$1" ]; }
+# Waits for what has to happen first, not for a time: a busy machine starts claude late.
+until_true() { local _; for _ in $(seq 100); do "$@" && return; sleep 0.1; done; }
 
 begin "after a hard limit claude runs again under the noted account, on the same pipes, and knows the host"
 two_accounts
@@ -53,9 +56,16 @@ assert_contains "$(relay_n 2)" "work SDK=own RELAY=parent CONTINUE=20" "second e
 assert_contains "$(relay_n 2)" "TRIED=default PROMPT=yes" "second environment" &&
 assert_eq "{\"default\":$INIT}"$'\n'"{\"default\":$(user "end rate_limit")}"$'\n'"{\"work\":$INIT}"$'\n'"{\"work\":$(user hello)}" "$out" "stdout" && ok
 
+begin "a plugin folder that is reached through a link works the same"
+two_accounts
+ln -s "$(cd "$(dirname "$ROTATE")/.." && pwd -P)" "$FAKE/linked"
+out="$( { echo "$INIT"; user hello; } | bash "$FAKE/linked/scripts/claude-rotate" "${SDK[@]}" --session-id "$SID" 2>/dev/null)"
+assert_eq "{\"default\":$INIT}"$'\n'"{\"default\":$(user hello)}" "$out" "stdout" &&
+assert_eq "default SDK=own RELAY=parent CONTINUE= TRIED= PROMPT=" "$(relay_n 1)" "environment" && ok
+
 begin "a prompt sent while claude ends is not lost, and goes before the continue"
 two_accounts
-out="$( { echo "$INIT"; user "end rate_limit"; sleep 1.6; user late; sleep 2; } | FAKE_END_S=2 bash "$ROTATE" "${SDK[@]}" --session-id "$SID" 2>/dev/null)"
+out="$( { echo "$INIT"; user "end rate_limit"; until_true test -s "$BASE/sdk-next/$SID.json"; sleep 0.3; user late; until_true relay_ran 2; sleep 0.5; } | FAKE_END_S=2 bash "$ROTATE" "${SDK[@]}" --session-id "$SID" 2>/dev/null)"
 assert_contains "$out" "{\"work\":$(user late)}" "stdout" &&
 assert_not_contains "$out" "{\"default\":$(user late)}" "stdout" &&
 assert_contains "$(relay_n 2)" "CONTINUE= " "the continue" && ok
