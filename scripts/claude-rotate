@@ -147,6 +147,9 @@ launch_once() {
   local pinned="$account" config_env=() sdk_env=()
   # Notes past their hour are not read any more (SDK_NEXT_MS in hooks/policy.ts).
   find "$BASE/sdk-next" -name '*.json' -mmin +60 -delete 2>/dev/null || true
+  # What the mod decided at each switch (sdkLogPath in hooks/policy.ts): a few lines per session,
+  # read after a switch that went wrong. Kept a week.
+  find "$BASE/sdk-log" -name '*.jsonl' -mtime +7 -delete 2>/dev/null || true
   # The session's own next account first (the mod notes it when it ends a session), else the emptiest.
   [ -n "$account" ] || account="$(pick "" "$(resumed_id ${native[@]+"${native[@]}"})" || true)"
   if [ -z "$account" ]; then

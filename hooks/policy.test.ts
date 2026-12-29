@@ -6,27 +6,38 @@ import {
   bindingPercent,
   clampThreshold,
   effectivePercent,
+  END_HELD_EXIT,
+  END_SESSION_SCRIPT,
   endedTaskIds,
+  endSessionArgv,
   formatReset,
+  handoffLauncherPid,
+  heldJobs,
   isKnownFull,
+  isLimitMessage,
+  isOutOfModel,
   isSdkSession,
   isStale,
   isUsableNext,
+  jobKindOf,
+  jobKindOfTask,
   leavesWork,
-  handoffLauncherPid,
+  limitedModelOf,
+  limitTextOf,
   matchAccount,
+  modelLimitUntil,
   NO_WORK,
   ownsHandoff,
+  parseToolShells,
   pickNext,
   probeArgv,
   probeVerdict,
-  isOutOfModel,
-  limitedModelOf,
-  modelLimitUntil,
   rankCandidates,
+  sdkLogPath,
   sdkNextPath,
   startedTaskId,
   takenOver,
+  TOOL_SHELLS_SCRIPT,
 } from './policy'
 
 const NOW = Date.parse('2026-10-09T12:00:00Z')
@@ -309,5 +320,82 @@ describe('an SDK session', () => {
       ...NO_WORK, turnId: 't1', started: [...started, { id: '', toolUseId: 'toolu_b' }], calls: [],
     })
     expect(takenOver(NO_WORK)).toEqual(NO_WORK)
+  })
+})
+
+describe('what holds an SDK session back', () => {
+  test('the process list is counted by kind, and one that cannot be read is no empty list', () => {
+    expect(parseToolShells('')).toEqual({ commands: 0, watches: 0 })
+    expect(parseToolShells('4711 command\n 4712 watch\n4713 command\n')).toEqual({ commands: 2, watches: 1 })
+    expect(parseToolShells('0 unreadable\n')).toBeUndefined()
+    expect(parseToolShells('4711 command\nps: illegal option\n')).toBeUndefined()
+  })
+
+  test('the script that ends the session carries the hold, and no line of either script holds the mark it looks for', () => {
+    expect(endSessionArgv()).toEqual(['sh', '-c', END_SESSION_SCRIPT, 'sh', 'none'])
+    expect(endSessionArgv('commands').at(-1)).toBe('commands')
+    expect(END_SESSION_SCRIPT).toContain(`exit ${END_HELD_EXIT}`)
+    // A shell that runs the script would count itself as a tool shell.
+    expect(END_SESSION_SCRIPT.includes('shell-snapshots/snapshot-')).toBe(false)
+    expect(TOOL_SHELLS_SCRIPT.includes('shell-snapshots/snapshot-')).toBe(false)
+    // The signal is the last line: every check stands before it.
+    expect(END_SESSION_SCRIPT.trimEnd().split('\n').at(-1)).toBe('kill -TERM "$PPID"')
+  })
+
+  test('a tool call names its task and its kind', () => {
+    expect(startedTaskId('Bash', { run_in_background: true }, { backgroundTaskId: 'b7' })).toBe('b7')
+    expect(startedTaskId('Bash', {}, { backgroundTaskId: 'b8' })).toBe('b8')
+    expect(startedTaskId('Monitor', {}, { taskId: 'm1', timeoutMs: 1 })).toBe('m1')
+    expect(startedTaskId('Monitor', {}, {})).toBe('')
+    expect(startedTaskId('Bash', {}, { stdout: '' })).toBeUndefined()
+    expect(startedTaskId('Read', {}, { taskId: 'x' })).toBeUndefined()
+    expect([jobKindOf('Bash'), jobKindOf('Monitor'), jobKindOf('ScheduleWakeup'), jobKindOf('CronCreate'), jobKindOf('Workflow')]).toEqual(['command', 'watch', 'wakeup', 'wakeup', 'other'])
+    expect([jobKindOfTask('shell'), jobKindOfTask('monitor'), jobKindOfTask('workflow'), jobKindOfTask('subagent')]).toEqual(['command', 'watch', 'other', 'other'])
+  })
+
+  test('at a hard limit a watch and a wakeup hold nothing; where the process list is the judge, it answers for commands and watches', () => {
+    const work = {
+      ...NO_WORK,
+      started: [
+        { id: 'b7', toolUseId: 'a', kind: 'command' as const },
+        { id: 'm1', toolUseId: 'b', kind: 'watch' as const },
+        { id: '', toolUseId: 'c', kind: 'wakeup' as const },
+        { id: '', toolUseId: 'd' },
+      ],
+      background: [
+        { id: 'w1', type: 'workflow', status: 'running', description: '' },
+        { id: 'm2', type: 'monitor', status: 'running', description: '' },
+        { id: 'b9', type: 'shell', status: 'completed', description: '' },
+      ],
+    }
+    expect(heldJobs(work, false, false)).toBe(6)
+    expect(heldJobs(work, true, false)).toBe(3)
+    // A job of no known kind (an older record, a call a new copy took over) always holds.
+    expect(heldJobs(work, false, true)).toBe(3)
+    expect(heldJobs(work, true, true)).toBe(2)
+    expect(heldJobs(NO_WORK, true, false)).toBe(0)
+  })
+
+  test('the limit message is known by its words, and as a row by the model that never spoke it', () => {
+    expect(isLimitMessage("You've hit your 5-hour limit · resets 3pm (America/New_York)")).toBe(true)
+    expect(isLimitMessage("You've hit your org's monthly spend limit · run /usage-credits to raise it")).toBe(true)
+    expect(isLimitMessage("You've hit your Fable limit · resets Jan 2 at 1pm")).toBe(true)
+    expect(isLimitMessage('The rate limit of the API is 50 requests a minute.')).toBe(false)
+    expect(isLimitMessage(undefined)).toBe(false)
+    const row = (model: string, door = 'response') => ({
+      door,
+      origin: { kind: 'model', model },
+      message: { content: [{ type: 'text', text: "You've hit your weekly limit · resets 1pm" }] },
+    })
+    expect(limitTextOf(row('<synthetic>'))).toBe("You've hit your weekly limit · resets 1pm")
+    expect(limitTextOf(row('claude-fable-5-2'))).toBeUndefined()
+    expect(limitTextOf(row('<synthetic>', 'notice'))).toBeUndefined()
+    expect(limitTextOf({ door: 'response', origin: { kind: 'model', model: '<synthetic>' }, message: { content: [{ type: 'text', text: 'API Error: 500' }] } })).toBeUndefined()
+    expect(limitTextOf({ door: 'prompt', origin: null, message: null })).toBeUndefined()
+  })
+
+  test('the decision log sits beside the notes, under a plain session id alone', () => {
+    expect(sdkLogPath('/b', 'abc-123')).toBe('/b/sdk-log/abc-123.jsonl')
+    expect(sdkLogPath('/b', '../x')).toBeUndefined()
   })
 })

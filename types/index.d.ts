@@ -52,6 +52,9 @@ export type Handoff = {
 
 export type BackgroundTask = { id: string; type: string; status: string; description: string }
 
+/** What a job is, for the question of what a switch waits for: a background command, a watch (Monitor), a scheduled wakeup, anything else. */
+export type JobKind = 'command' | 'watch' | 'wakeup' | 'other'
+
 /**
  * What runs in this session, as far as the mod heard. The host keeps it (`$.state`), because the mod's own
  * memory goes when its code is loaded again within one claude: a plugin reload, or a hooks worker that
@@ -64,14 +67,16 @@ export type Work = {
   hasFinishedTurn: boolean
   /** The background tasks the last `Stop` reported. */
   background: BackgroundTask[]
-  /** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none. */
-  started: { id: string; toolUseId: string }[]
+  /** Tasks started since that `Stop`. A turn that fails (a usage limit) raises none; some accounts never do. */
+  started: { id: string; toolUseId: string; kind?: JobKind }[]
   /** Tool calls in flight that will leave a task behind, by tool call id. */
   calls: string[]
   /** The wakeups the last `Stop` reported (cron, /loop): they fire in this process alone. */
   wakeups: number
   /** The switch an SDK session waits to carry out, so a reload does not forget it. */
   next: { to: string; reason: Handoff['reason'] } | null
+  /** True once the process list showed a tool shell of this session: from then on it answers for commands and watches. */
+  seesShells?: boolean
 }
 
 declare module 'claude-code' {

@@ -93,6 +93,13 @@ assert_contains "$(env_n 1)" "QUOTA_ROTATE_ACCOUNT=default" &&
 assert_contains "$(env_n 2)" "QUOTA_ROTATE_ACCOUNT=default" &&
 assert_contains "$(env_n 3)" "QUOTA_ROTATE_ACCOUNT=default" && ok
 
+begin "a session's decision log is kept a week, then deleted at a launch"
+world; register default 5; sdk_claude
+mkdir -p "$BASE/sdk-log"; echo '{}' >"$BASE/sdk-log/s-new.jsonl"; echo '{}' >"$BASE/sdk-log/s-old.jsonl"
+touch -t 202001010000 "$BASE/sdk-log/s-old.jsonl"
+bash "$ROTATE" "${SDK[@]}" </dev/null >/dev/null 2>&1
+assert_file "$BASE/sdk-log/s-new.jsonl" && assert_no_file "$BASE/sdk-log/s-old.jsonl" && ok
+
 begin "--account, and a run that only prints stream-json: launched the same way, never ended by the mod"
 world; register default 5; register work 40; sdk_claude
 bash "$ROTATE" --account work "${SDK[@]}" </dev/null >/dev/null 2>&1
