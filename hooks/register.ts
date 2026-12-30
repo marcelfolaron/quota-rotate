@@ -155,6 +155,8 @@ let turnCount = 0
 let ownTurnCount = 0
 /** The reason and turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
 let endingAt: string | undefined
+/** The own turn count at which Claude Code's word alone held an end at a hard limit back: it does so once. */
+let heldByStatusAt: number | undefined
 /** The end of this process is being carried out, or its signal was sent: no second one starts. */
 let isEnding = false
 /** A check asked for the switch while an end was being carried out; it is asked again when that end sent no signal. */
@@ -592,10 +594,16 @@ async function isHeldByStatus($: EngineInterface, isHard: boolean): Promise<bool
   if (status === undefined || status === 'idle') return false
   if (!isHard) return true
   try {
-    return !(await $.agent.list()).some(agent => BUSY_AGENT.has(agent.status))
+    if ((await $.agent.list()).some(agent => BUSY_AGENT.has(agent.status))) return false
   } catch {
     return false
   }
+  // It can be a turn that this copy has not heard of yet. Its start is heard before the next check; a
+  // session that stays busy without one would answer nobody.
+  if (heldByStatusAt === ownTurnCount) return false
+  heldByStatusAt = ownTurnCount
+  await logDecision($, 'held back', { by: 'the session status' })
+  return true
 }
 
 function giveUpSwitch($: EngineInterface, text: string): void {
@@ -893,6 +901,7 @@ export const register: Register = (on, options) => {
   turnCount = 0
   ownTurnCount = 0
   endingAt = undefined
+  heldByStatusAt = undefined
   isEnding = false
   isAskedAgain = false
   limitHeard = undefined

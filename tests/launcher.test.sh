@@ -48,7 +48,7 @@ scenario "handoff work sid-123 rate_limit" "exit 0"
 out="$(bash "$ROTATE" -r old-session --model opus 2>&1 >/dev/null)"
 assert_eq 2 "$(launches)" "launches" &&
 assert_eq "ARGV: [-r] [old-session] [--model] [opus]" "$(launch_n 1)" "first argv" &&
-assert_contains "$(launch_n 2)" "[--resume] [sid-123] [The account was switched because of a usage limit. Continue exactly where you left off. Background commands, watches and agents that still ran were stopped: start again the ones you need.] [--model] [opus]" "second argv" &&
+assert_contains "$(launch_n 2)" "[--resume] [sid-123] [The account was switched because of a usage limit. Continue exactly where you left off. Background commands, watches, wakeups and agents that still ran were stopped: start again the ones you need.] [--model] [opus]" "second argv" &&
 assert_contains "$(env_n 2)" "QUOTA_ROTATE_ACCOUNT=work" &&
 assert_contains "$(env_n 2)" "CLAUDE_CONFIG_DIR=$BASE/work" &&
 assert_contains "$(env_n 2)" "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 " &&
@@ -145,7 +145,7 @@ RC_ROW="{\"type\":\"bridge-session\",\"sessionId\":\"$SID\",\"bridgeSessionId\":
 RC_OFF="{\"type\":\"bridge-session\",\"sessionId\":\"$SID\",\"bridgeSessionId\":\"\",\"lastSequenceNum\":0}"
 title_row() { printf '{"type":"custom-title","customTitle":"%s","sessionId":"%s"}' "$1" "${2:-$SID}"; }
 ai_row() { printf '{"type":"ai-title","aiTitle":"%s","sessionId":"%s"}' "$1" "${2:-$SID}"; }
-RESUME_TEXT="The account was switched because of a usage limit. Continue exactly where you left off. Background commands, watches and agents that still ran were stopped: start again the ones you need."
+RESUME_TEXT="The account was switched because of a usage limit. Continue exactly where you left off. Background commands, watches, wakeups and agents that still ran were stopped: start again the ones you need."
 
 begin "a handoff names the Remote Control session after the session's title, before the resume prompt"
 world; register default 90; register work 40; register personal 10

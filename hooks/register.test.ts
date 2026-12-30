@@ -785,6 +785,21 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
   })
 
+  test('at a hard limit a session that stays busy with nothing in it is ended at the second check', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    h.status = 'busy'
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    expect(h.decisions().at(-1)).toEqual(expect.objectContaining({ what: 'held back' }))
+    await clock.advance(61_000)
+    expect(h.isEnded()).toBe(true)
+  })
+
   test('output that the host has long read holds nothing up', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
@@ -1089,6 +1104,9 @@ describe('under an SDK host', () => {
     h.shells = '4711 command\n'
     await $.turn.start({ text: 'go', turnId: 't1' })
     await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    // Its own turn is waited for at a hard limit too.
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
     await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
     await clock.advance(800)
     expect(h.isEnded()).toBe(true)
