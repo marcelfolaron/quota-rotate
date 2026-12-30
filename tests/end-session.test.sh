@@ -90,15 +90,15 @@ stage claude "other" "$LIST"
 assert_eq 0 "$(status)" "exit code" && assert_eq "" "$(cat "$DIR/out")" "list" && ok
 clear_stages
 
-begin "at a hard limit a background command holds the end back: no signal, exit code 4"
-stage claude "command watch" "$END" commands
+begin "at the threshold a background command holds the end back: no signal, exit code 4"
+stage claude "command other" "$END" all
 assert_eq 4 "$(status)" "exit code" &&
 assert_eq "held 1" "$(cat "$DIR/out")" "what it printed" &&
 assert_eq yes "$(is_alive)" "the session lives" && ok
 clear_stages
 
-begin "at a hard limit a watch alone holds nothing: the session gets SIGTERM"
-stage claude "watch other" "$END" commands
+begin "at a hard limit a command and a watch hold nothing: the session gets SIGTERM"
+stage claude "command watch" "$END" none
 assert_eq none "$(status)" "the script's parent ended before it noted a code" &&
 assert_eq 143 "$(ended_with)" "the session's exit status" && ok
 clear_stages

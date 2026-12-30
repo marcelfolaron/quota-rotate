@@ -277,8 +277,8 @@ export function parseToolShells(stdout: string): ToolShells | undefined {
   return shells
 }
 
-/** Which tool shells hold an SDK session's end back: `all` of them, background `commands` alone, or `none`. */
-export type EndHold = 'all' | 'commands' | 'none'
+/** Whether the tool shells of an SDK session hold its end back: at the threshold `all` of them, at a hard limit `none`. */
+export type EndHold = 'all' | 'none'
 
 /** END_SESSION_SCRIPT's exit code when a tool shell holds the end back: no signal was sent. */
 export const END_HELD_EXIT = 4
@@ -302,7 +302,7 @@ export const END_SESSION_SCRIPT = [
   '  *) echo "parent $PPID is not claude: $parent" >&2; exit 3 ;;',
   'esac',
   'if [ "${1:-none}" != none ]; then',
-  "  held=\"$(tool_shells \"$PPID\" | awk -v hold=\"$1\" '$2 == \"command\" || $2 == \"unreadable\" || (hold == \"all\" && $2 == \"watch\") { n++ } END { print n + 0 }')\"",
+  "  held=\"$(tool_shells \"$PPID\" | awk '$2 == \"command\" || $2 == \"unreadable\" || $2 == \"watch\" { n++ } END { print n + 0 }')\"",
   `  if [ "$held" != 0 ]; then echo "held $held"; exit ${END_HELD_EXIT}; fi`,
   'fi',
   'kill -TERM "$PPID"',
@@ -409,14 +409,18 @@ export function isUsableNext(
 }
 
 /**
- * How long an SDK session stays idle before it ends. Claude Code does not wait for a slow reader when
- * it is signalled, so a long result still in the pipe would be cut off: the wait grows with the
- * turn's output (its tool results and its answer). The stream carries an answer up to three times
- * (deltas, message, result), and the pace of 100
- * characters a millisecond is far below what a host reads.
+ * When the host has read an SDK session's output, `length` characters more included; `clearAt` is the
+ * answer for what came before. Claude Code does not wait for a slow reader when it is signalled, so a
+ * long result still in the pipe would be cut off. The stream carries an answer up to three times
+ * (deltas, message, result), and the pace of 100 characters a millisecond is far below what a host reads.
  */
-export function sdkEndDelayMs(outputLength: number, baseMs: number): number {
-  return baseMs + Math.ceil((3 * outputLength) / 100)
+export function pipeClearAt(clearAt: number, nowMs: number, length: number): number {
+  return Math.max(clearAt, nowMs) + Math.ceil((3 * length) / 100)
+}
+
+/** How long an SDK session stays idle before it ends: until its output is read, and `baseMs` more. */
+export function sdkEndDelayMs(clearAt: number, nowMs: number, baseMs: number): number {
+  return baseMs + Math.max(0, clearAt - nowMs)
 }
 
 /** Tools that leave work behind their call without a task id in the result: a watch, a workflow, a scheduled wakeup. */
@@ -455,18 +459,12 @@ export function startedTaskId(toolName: string, input: unknown, response: unknow
 }
 
 /**
- * How many recorded jobs hold a switch back (the wakeups a `Stop` counted are asked for apart). At a
- * hard limit (`isHard`) a watch and a scheduled wakeup do not: the account answers nothing they
- * bring, and a resumed session is told that they stopped. Where the process list was seen to show
- * this session's tool shells (`seesShells`), it answers for commands and watches, and the record
- * for the rest: a record alone can keep a job that ended.
+ * How many recorded jobs hold a switch at the threshold back (the wakeups a `Stop` counted are asked
+ * for apart). Where the process list was seen to show this session's tool shells (`seesShells`), it
+ * answers for commands and watches, and the record for the rest: a record alone can keep a job that ended.
  */
-export function heldJobs(work: Work, isHard: boolean, seesShells: boolean): number {
-  const holds = (kind: JobKind | undefined): boolean => {
-    if (isHard && (kind === 'watch' || kind === 'wakeup')) return false
-    if (seesShells && (kind === 'command' || kind === 'watch')) return false
-    return true
-  }
+export function heldJobs(work: Work, seesShells: boolean): number {
+  const holds = (kind: JobKind | undefined): boolean => !(seesShells && (kind === 'command' || kind === 'watch'))
   const started = work.started.filter(task => holds(task.kind)).length
   const background = work.background.filter(
     task => (task.status === 'running' || task.status === 'pending') && holds(jobKindOfTask(task.type)),
