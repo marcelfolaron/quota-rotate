@@ -168,20 +168,20 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
   - At the switch threshold, and at a switch that you asked for, "nothing" is: no turn, no
     agent, no background command, no watch (`Monitor`), no other background task and no
     scheduled wakeup.
-  - At a hard limit a turn, an agent, a background command and any other background task
-    are waited for too. A watch and a scheduled wakeup are not: the account answers nothing
-    that they bring, and a watch can run for hours. Claude Code stops them with the
-    process and tells the resumed session that they stopped.
+  - At a hard limit only the session's own turn is waited for. Agents, background commands,
+    watches and wakeups are stopped with the process: the session answers nobody until it
+    is switched, and a command that waits for CI can run for hours. Claude Code tells the
+    resumed session what stopped, and the prompt to go on asks for a new start of what is
+    still needed.
 - The mod hears a job start from the tool call itself (`tool.call`), and a hard limit from
   the row that Claude Code writes into the conversation. It does not need the classic hook
   events (`PostToolUse`, `Stop`, `StopFailure`), and uses them where they come. Under one
   account of a Team plan Claude Code 2.1.358 raised none of them (a test showed it; the
-  cause is not known). Version 0.5.2 of the mod therefore ended a session there 0.8 s
-  after a hard limit, with a command running.
+  cause is not known).
 - The script that sends the signal looks at the process list first, in the same shell. A
-  background command of this session that still runs holds the end back, whatever the
-  record says, and so does a process list that cannot be read. No command can start
-  between that look and the signal.
+  background command or a watch of this session that still runs holds an end at the
+  threshold back, whatever the record says, and so does a process list that cannot be
+  read. No command can start between that look and the signal.
 - What runs is recorded in the session's state (`$.state`), which Claude Code itself holds.
   The mod can be loaded again in the middle of a turn: on a plugin reload, or when any
   plugin holds up the hooks worker for 20 seconds and Claude Code replaces it. The new copy

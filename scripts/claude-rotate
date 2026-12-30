@@ -25,7 +25,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib.sh"
 
 SWITCH_AT="${QUOTA_ROTATE_SWITCH_AT:-95}"
-RESUME_PROMPT="${QUOTA_ROTATE_RESUME_PROMPT:-The account was switched because of a usage limit. Continue exactly where you left off.}"
+RESUME_PROMPT="${QUOTA_ROTATE_RESUME_PROMPT:-The account was switched because of a usage limit. Continue exactly where you left off. Background commands, watches and agents that still ran were stopped: start again the ones you need.}"
 
 case "${1:-}" in
   -h|--help)

@@ -569,6 +569,13 @@ describe('under an SDK host', () => {
   const NEXT = `${BASE}/sdk-next/sess-1.json`
   const SDK_ENV = { QUOTA_ROTATE_ACCOUNT: 'work', QUOTA_ROTATE_SDK_PID: '77', CLAUDE_CONFIG_DIR: `${BASE}/work` }
   const SDK_START = { ...START, isInteractive: false }
+  /** The limit as Claude Code writes it into the conversation. */
+  const LIMIT_ROW = {
+    door: 'response',
+    origin: { kind: 'model', model: '<synthetic>' },
+    uuid: 'u1',
+    message: { type: 'assistant', content: [{ type: 'text', text: "You've hit your org's monthly spend limit · run /usage-credits to raise it" }] },
+  } as never
   const noted = (h: Host) => (h.files.has(NEXT) ? (JSON.parse(h.files.get(NEXT)!) as Handoff) : undefined)
 
   test('at the threshold it notes the next account and ends once the turn is over and quiet', async ($, on) => {
@@ -629,13 +636,13 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
   })
 
-  test('a hard limit waits for agents too, and an agent list that fails counts as busy', async ($, on) => {
+  test('at the threshold agents are waited for, and an agent list that fails counts as busy', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.agents = [{ id: 'a1', status: 'running' }]
-    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.session.measure(measure(97))
     await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
     await clock.advance(5_000)
     expect(h.isEnded()).toBe(false)
@@ -648,16 +655,16 @@ describe('under an SDK host', () => {
     await $.classic.SubagentStop({ stop_hook_active: false, agent_id: 'a1', agent_type: 'x', agent_transcript_path: '' } as never)
     await clock.advance(800)
     expect(h.isEnded()).toBe(true)
-    expect(noted(h)?.reason).toBe('rate_limit')
+    expect(noted(h)?.reason).toBe('threshold')
   })
 
-  test('a task started in a turn that died on the limit is waited for until its notification', async ($, on) => {
+  test('at the threshold a task is waited for until its notification', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'make', run_in_background: true }, tool_response: { backgroundTaskId: 'b7' }, tool_use_id: 'x' } as never)
-    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.session.measure(measure(97))
     await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
@@ -705,62 +712,113 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
   })
 
-  test('at a hard limit a watch and a scheduled wakeup do not hold the switch back, a background command does', async ($, on) => {
+  // 2026-12-30: at one real limit three sessions waited for a command that waited for CI, or for two agents
+  // that had died on the same limit without a word, and answered nobody until they were ended by hand.
+  for (const [what, answerLimit] of [['StopFailure', false], ['the row alone', true]] as const) {
+    test(`at a hard limit only the session's own turn is waited for, not what runs beside it: heard by ${what}`, async ($, on) => {
+      const h = host(on, SDK_ENV, files())
+      const clock = mock.clock(on, { now: NOW })
+      await $.session.start(SDK_START)
+      await $.turn.start({ text: 'go', turnId: 't1' })
+      h.toolResults.toolu_m = { taskId: 'm1', timeoutMs: 3_600_000, persistent: false }
+      h.toolResults.toolu_b = { backgroundTaskId: 'b7' }
+      await $.tool.call({ tool: 'Monitor', command: 'gh pr checks --watch', tool_use_id: 'toolu_m' } as never)
+      await $.tool.call({ tool: 'ScheduleWakeup', delaySeconds: 1200, tool_use_id: 'toolu_w' } as never)
+      await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
+      expect(h.kept?.started).toEqual([
+        { id: 'm1', toolUseId: 'toolu_m', kind: 'watch' },
+        { id: '', toolUseId: 'toolu_w', kind: 'wakeup' },
+        { id: 'b7', toolUseId: 'toolu_b', kind: 'command' },
+      ])
+      h.shells = h.shellsAtEnd = '4711 command\n4712 watch\n'
+      // An agent whose turn's end is never raised; Claude Code says busy as long as it runs.
+      h.agents = [{ id: 'a1', status: 'running' }]
+      h.status = 'busy'
+      await $.turn.start({ text: 'part', turnId: 'a1-t1', agentId: 'a1' } as never)
+      if (answerLimit) await $.session.append(LIMIT_ROW)
+      else await $.classic.StopFailure({ error: 'rate_limit' } as never)
+      await clock.advance(5_000)
+      expect(h.isEnded()).toBe(false)
+      expect(h.statuses.at(-1)).toBe('switching to personal once this turn ends')
+      await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+      // Another agent's turn begins meanwhile: it changes nothing.
+      await $.turn.start({ text: 'part', turnId: 'a2-t1', agentId: 'a2' } as never)
+      await clock.advance(800)
+      expect(h.isEnded()).toBe(true)
+      expect(noted(h)?.reason).toBe('rate_limit')
+      expect(h.decisions().find(line => line.what === 'ends')).toEqual(expect.objectContaining({ reason: 'rate_limit', hold: 'none' }))
+    })
+  }
+
+  test('a switch that waits at the threshold for a command goes at once when the hard limit comes', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
-    h.toolResults.toolu_m = { taskId: 'm1', timeoutMs: 3_600_000, persistent: false }
-    h.toolResults.toolu_b = { backgroundTaskId: 'b7' }
-    await $.tool.call({ tool: 'Monitor', command: 'gh pr checks --watch', tool_use_id: 'toolu_m' } as never)
-    await $.tool.call({ tool: 'ScheduleWakeup', delaySeconds: 1200, tool_use_id: 'toolu_w' } as never)
-    await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
-    expect(h.kept?.started).toEqual([
-      { id: 'm1', toolUseId: 'toolu_m', kind: 'watch' },
-      { id: '', toolUseId: 'toolu_w', kind: 'wakeup' },
-      { id: 'b7', toolUseId: 'toolu_b', kind: 'command' },
-    ])
-    await $.classic.StopFailure({ error: 'rate_limit' } as never)
-    await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
+    h.shells = h.shellsAtEnd = '4711 command\n'
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
-    expect(h.statuses.at(-1)).toBe('switching to personal once the background task ends')
-    await $.prompt.submit({ text: '<task-id>b7</task-id><tool-use-id>toolu_b</tool-use-id><status>completed</status>', origin: { kind: 'task-notification' } } as never)
+    await $.turn.start({ text: 'more', turnId: 't2' })
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t2'), answer: '', reason: 'error' as const })
     await clock.advance(800)
     expect(h.isEnded()).toBe(true)
     expect(noted(h)?.reason).toBe('rate_limit')
+  })
+
+  test('at a hard limit a turn that this copy did not hear begin is not cut off', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    // Busy, and no agent runs: it is a turn.
+    h.status = 'busy'
+    await clock.advance(5_000)
+    expect(h.isEnded()).toBe(false)
+    h.status = 'idle'
+    await $.session.state({ status: 'idle' } as never)
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('output that the host has long read holds nothing up', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    h.toolResults.toolu_r = { text: 'x'.repeat(1_200_000) }
+    await $.tool.call({ tool: 'Read', file_path: '/a', tool_use_id: 'toolu_r' } as never)
+    await clock.advance(60_000)
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
   })
 
   // An account on which Claude Code raises no classic event (seen on one of a Team plan, 2026-12-29: three
   // sessions ended 0.8 s after a hard limit with a command or a watch running). The mod hears the tool
   // call itself, and the limit as a row of the conversation. These tests raise no PostToolUse, Stop or
   // StopFailure; the test engine raises PreToolUse with a tool call, which names the call and no task.
-  const LIMIT_ROW = {
-    door: 'response',
-    origin: { kind: 'model', model: '<synthetic>' },
-    uuid: 'u1',
-    message: { type: 'assistant', content: [{ type: 'text', text: "You've hit your org's monthly spend limit · run /usage-credits to raise it" }] },
-  } as never
-
-  test('with no classic event, a command started by a tool call holds a hard limit back until it ends', async ($, on) => {
+  test('with no classic event, a command started by a tool call holds a switch at the threshold back until it ends', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.toolResults.toolu_b = { backgroundTaskId: 'b7' }
     await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
-    await $.session.measure(measure(100))
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
-    // The limit was heard as one: the note says so, and not `threshold`.
-    expect(noted(h)?.reason).toBe('rate_limit')
     await $.prompt.submit({ text: '<task-notification><task-id>b7</task-id><tool-use-id>toolu_b</tool-use-id><status>completed</status></task-notification>', origin: { kind: 'task-notification' } } as never)
     await clock.advance(800)
     expect(h.isEnded()).toBe(true)
-    expect(h.decisions().map(line => line.what)).toEqual(expect.arrayContaining(['limit heard', 'switch decided', 'waits', 'free to end', 'ends']))
-    expect(h.decisions().find(line => line.what === 'ends')).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit', hold: 'commands' }))
+    expect(h.decisions().map(line => line.what)).toEqual(expect.arrayContaining(['switch decided', 'waits', 'free to end', 'ends']))
+    expect(h.decisions().find(line => line.what === 'ends')).toEqual(expect.objectContaining({ to: 'personal', reason: 'threshold', hold: 'all' }))
   })
 
   test('the signal is sent once: a check that arrives after it, while the process closes, starts no second end', async ($, on) => {
@@ -797,11 +855,25 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
     expect(h.relaySignals()).toEqual(['-USR1 55'])
     const at = (test: (argv: string[]) => boolean) => h.runs.findLastIndex(test)
-    expect(at(argv => argv[0] === 'kill')).toBeLessThan(at(argv => argv[2] === TOOL_SHELLS_SCRIPT))
+    expect(at(argv => argv[0] === 'kill')).toBeLessThan(at(argv => argv[2] === END_SESSION_SCRIPT))
     expect((noted(h) as Handoff).tried).toEqual(['work'])
     // It did not end after all: the host is heard again.
     await clock.advance(10_000)
     expect(h.relaySignals()).toEqual(['-USR1 55', '-USR2 55'])
+  })
+
+  test('at the threshold the relay holds the lines of its host before the last look at what runs', async ($, on) => {
+    const h = host(on, RELAY_ENV, files())
+    h.parentPid = '55'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'go', turnId: 't1' })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    const at = (test: (argv: string[]) => boolean) => h.runs.findLastIndex(test)
+    expect(at(argv => argv[0] === 'kill')).toBeLessThan(at(argv => argv[2] === TOOL_SHELLS_SCRIPT))
   })
 
   for (const order of ['the row first', 'the reading first']) {
@@ -835,8 +907,8 @@ describe('under an SDK host', () => {
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.shellsAtEnd = '4711 command\n'
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(800)
     expect(h.isEnded()).toBe(false)
     expect(h.relaySignals()).toEqual(['-USR1 55', '-USR2 55'])
@@ -914,13 +986,16 @@ describe('under an SDK host', () => {
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.shells = '4711 command\n4712 watch\n'
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
     expect(h.statuses.at(-1)).toBe('switching to personal once the background command ends')
-    // The command ended; the watch alone holds no hard limit back. The next check is the minute's.
     h.shells = '4712 watch\n'
+    await clock.advance(61_000)
+    expect(h.isEnded()).toBe(false)
+    // Nothing runs any more. The next check is the minute's.
+    h.shells = ''
     await clock.advance(61_000)
     expect(h.isEnded()).toBe(true)
   })
@@ -931,11 +1006,11 @@ describe('under an SDK host', () => {
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.shellsAtEnd = '4711 command\n'
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(5_000)
     expect(h.isEnded()).toBe(false)
-    expect(h.runs.some(argv => argv[2] === END_SESSION_SCRIPT && argv[4] === 'commands')).toBe(true)
+    expect(h.runs.some(argv => argv[2] === END_SESSION_SCRIPT && argv[4] === 'all')).toBe(true)
     expect(h.decisions().some(line => line.what === 'end held back')).toBe(true)
     expect(h.toasts.some(text => text.includes('could not end'))).toBe(false)
     h.shellsAtEnd = ''
@@ -943,14 +1018,14 @@ describe('under an SDK host', () => {
     expect(h.isEnded()).toBe(true)
   })
 
-  test('a process list that cannot be read holds the end back', async ($, on) => {
+  test('at the threshold a process list that cannot be read holds the end back', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await $.turn.start({ text: 'go', turnId: 't1' })
     h.shells = '0 unreadable\n'
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
     expect(h.statuses.at(-1)).toBe('switching to personal once a command check ends')
@@ -982,8 +1057,8 @@ describe('under an SDK host', () => {
     h.shells = '4711 command\n'
     await $.tool.call({ tool: 'Bash', command: 'make', run_in_background: true, tool_use_id: 'toolu_b' } as never)
     expect(h.kept?.seesShells).toBe(true)
-    await $.session.append(LIMIT_ROW)
-    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await $.session.measure(measure(97))
+    await $.turn.complete(turnDone('t1'))
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
     // The command ended and no notification came: the record still names it, the process list does not.
@@ -1100,12 +1175,12 @@ describe('under an SDK host', () => {
     expect(h.kept).toEqual(expect.objectContaining({ turnId: '', hasFinishedTurn: true, started: [], calls: [], background: [running] }))
   })
 
-  test('loaded again in the middle of a turn, a hard limit waits for both jobs, one by one, then hands over', async ($, on) => {
+  test('loaded again in the middle of a turn, a switch at the threshold waits for both jobs, one by one, then hands over', async ($, on) => {
     const h = host(on, SDK_ENV, files())
     h.kept = inTurn
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
-    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.session.measure(measure(97))
     await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
     await clock.advance(120_000)
     expect(h.isEnded()).toBe(false)
@@ -1119,7 +1194,7 @@ describe('under an SDK host', () => {
     await $.turn.complete({ ...turnDone('t3'), reason: 'error' as const })
     await clock.advance(800)
     expect(h.isEnded()).toBe(true)
-    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'threshold' }))
   })
 
   test('loaded again, events that come before session.start is done count and are not wiped by it', async ($, on) => {
@@ -1158,7 +1233,7 @@ describe('under an SDK host', () => {
     h.kept = { ...inTurn, started: [], calls: ['toolu_b'] }
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
-    await $.classic.StopFailure({ error: 'rate_limit' } as never)
+    await $.session.measure(measure(97))
     await $.turn.complete({ ...turnDone('t1'), reason: 'error' as const })
     // Still there for a copy after this one.
     expect(h.kept).toEqual(expect.objectContaining({ calls: [], started: [{ id: '', toolUseId: 'toolu_b' }] }))
@@ -1173,13 +1248,23 @@ describe('under an SDK host', () => {
 
   test('loaded again while it waits, the switch is still carried out once the last job is over', async ($, on) => {
     const h = host(on, SDK_ENV, files())
-    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'rate_limit' } }
+    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'threshold' } }
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(SDK_START)
     await clock.advance(61_000)
     expect(h.isEnded()).toBe(false)
     await $.prompt.submit(ended(SHELL))
     await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'threshold' }))
+  })
+
+  test('loaded again after a hard limit, with a job still running, the switch is carried out at its first check', async ($, on) => {
+    const h = host(on, SDK_ENV, files())
+    h.kept = { ...inTurn, turnId: '', started: [SHELL], next: { to: 'personal', reason: 'rate_limit' } }
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await clock.advance(61_000)
     expect(h.isEnded()).toBe(true)
     expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
   })

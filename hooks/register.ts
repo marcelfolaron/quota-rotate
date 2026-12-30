@@ -56,6 +56,7 @@ import {
   probeVerdict,
   rankCandidates,
   relaySignalArgv,
+  pipeClearAt,
   sdkEndDelayMs,
   sdkLogPath,
   sdkNextPath,
@@ -146,12 +147,14 @@ let takenTurn = ''
 let isStarted = false
 /** A usage limit that came before that; decided once it did. */
 let missedLimit: { message: string | undefined } | undefined
-/** Characters the last main turn put out: they set how long an SDK session waits before it ends. */
-let outputLength = 0
-/** Counts main turns begun: an SDK session's end, scheduled at one count, is off once another turn began. */
+/** When the host can have read what this session put out: an SDK session does not end before it. */
+let outputReadAt = 0
+/** Counts turns begun, agents' too: an SDK session's end, scheduled at one count, is off once another turn began. */
 let turnCount = 0
-/** The turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
-let endingAt: number | undefined
+/** The same without the agents' turns: what counts at a hard limit. */
+let ownTurnCount = 0
+/** The reason and turn count an SDK session's end is scheduled for, so it is scheduled, and signalled, once. */
+let endingAt: string | undefined
 /** The end of this process is being carried out, or its signal was sent: no second one starts. */
 let isEnding = false
 /** A check asked for the switch while an end was being carried out; it is asked again when that end sent no signal. */
@@ -480,6 +483,16 @@ async function changeWork($: EngineInterface, change: (current: Work) => Work): 
   await update($, keptWork, change)
 }
 
+/** True while the switch that waits is one at a hard limit: the account answers nothing more. */
+function isAtLimit(): boolean {
+  return pending?.reason === 'rate_limit'
+}
+
+/** The turns begun so far, to see whether one began meanwhile: at a hard limit the session's own alone. */
+function turnsBegun(isHard: boolean): number {
+  return isHard ? ownTurnCount : turnCount
+}
+
 /** What the session is in the middle of, or undefined when it is idle. */
 async function busyWith($: EngineInterface, isForced: boolean): Promise<string | undefined> {
   try {
@@ -488,8 +501,10 @@ async function busyWith($: EngineInterface, isForced: boolean): Promise<string |
   } catch {
     return 'a task check'
   }
-  if (turns.size > 0) return 'this turn'
-  if (identity.isSdk) return sdkBusyWith($, pending?.reason === 'rate_limit')
+  // At a hard limit the session's own turn alone: an agent's fails on the same limit, and the end of one
+  // that died on it may never be raised (2026-12-30: a session waited for two of them until it was ended by hand).
+  if (isAtLimit() ? turns.has(work.turnId) : turns.size > 0) return 'this turn'
+  if (identity.isSdk) return sdkBusyWith($)
   // A forced switch (rate limit, or asked for) waits for the turn alone: agents on this account are blocked too.
   if (isForced) return undefined
   let agents = 0
@@ -512,6 +527,11 @@ async function toolShells($: EngineInterface): Promise<ToolShells | undefined> {
   } catch {
     return undefined
   }
+}
+
+/** Counts output on its way to the host: an SDK session does not end before the host can have read it. */
+async function noteOutput($: EngineInterface, length: number): Promise<void> {
+  outputReadAt = pipeClearAt(outputReadAt, await $.clock.now(), length)
 }
 
 /** Adds one line to the SDK session's decision log. A log that cannot be written never stops a switch. */
@@ -539,27 +559,43 @@ async function logDecision($: EngineInterface, what: string, detail: Record<stri
 
 /**
  * As busyWith, for an SDK session, where ending the process ends everything in it and the host cannot
- * bring it back: every agent and background command is waited for, whatever the reason for the switch,
- * and what cannot be read counts as running. A watch and a scheduled wakeup are waited for too, but not
- * at a hard limit (`isHard`): the account answers nothing they bring, a watch can run for hours, and a
- * resumed session is told that they stopped. The process list is asked last: it costs a process.
+ * bring it back: at the threshold every agent, command, watch and wakeup is waited for, and what cannot
+ * be read counts as running. At a hard limit nothing of it is: the session answers nobody until it is
+ * switched, a command that waits for CI runs for an hour or two, and the resumed session is told what
+ * stopped and starts again what it needs. The process list is asked last: it costs a process.
  */
-async function sdkBusyWith($: EngineInterface, isHard: boolean): Promise<string | undefined> {
+async function sdkBusyWith($: EngineInterface): Promise<string | undefined> {
   if (!work.hasFinishedTurn) return 'the first turn'
+  if (isAtLimit()) return undefined
   try {
     const agents = (await $.agent.list()).filter(agent => BUSY_AGENT.has(agent.status)).length
     if (agents > 0) return agents === 1 ? 'the running agent' : `${agents} running agents`
   } catch {
     return 'an agent check'
   }
-  const tasks = heldJobs(work, isHard, work.seesShells === true)
+  const tasks = heldJobs(work, work.seesShells === true)
   if (tasks > 0) return tasks === 1 ? 'the background task' : `${tasks} background tasks`
-  if (!isHard && work.wakeups > 0) return 'the scheduled work'
+  if (work.wakeups > 0) return 'the scheduled work'
   const shells = await toolShells($)
   if (shells === undefined) return 'a command check'
   if (shells.commands > 0) return shells.commands === 1 ? 'the background command' : `${shells.commands} background commands`
-  if (!isHard && shells.watches > 0) return shells.watches === 1 ? 'the watch' : `${shells.watches} watches`
+  if (shells.watches > 0) return shells.watches === 1 ? 'the watch' : `${shells.watches} watches`
   return undefined
+}
+
+/**
+ * Whether Claude Code itself says that the session is not free. At a hard limit a busy one is free all
+ * the same while an agent runs: it says busy for an agent as well as for a turn.
+ */
+async function isHeldByStatus($: EngineInterface, isHard: boolean): Promise<boolean> {
+  const status = await sessionStatus($)
+  if (status === undefined || status === 'idle') return false
+  if (!isHard) return true
+  try {
+    return !(await $.agent.list()).some(agent => BUSY_AGENT.has(agent.status))
+  } catch {
+    return false
+  }
 }
 
 function giveUpSwitch($: EngineInterface, text: string): void {
@@ -600,7 +636,8 @@ async function endSession($: EngineInterface, to: string): Promise<void> {
 
 /** endSession's work: true when the signal was sent. */
 async function sendEnd($: EngineInterface, to: string): Promise<boolean> {
-  const endingTurn = turnCount
+  const isHard = isAtLimit()
+  const endingTurn = turnsBegun(isHard)
   try {
     // The file names the session that ends. A claude with an older copy of this mod, run from a
     // session's shell, can have written its own id there since switchTo did.
@@ -608,22 +645,21 @@ async function sendEnd($: EngineInterface, to: string): Promise<boolean> {
       endingAt = undefined
       // The host can have closed the session, or sent the next prompt, since the switch was scheduled.
       if (pending === undefined) return false
-      const checkedAt = turnCount
+      const checkedAt = turnsBegun(isHard)
       // First of all: a prompt that is passed on before this begins a turn, which the checks below see.
       await signalRelay($, 'hold')
       await writeHandoff($, to, pending.reason)
       if ((await busyWith($, false)) !== undefined) return false
       // Asked here alone: when a turn's end is raised, Claude Code can still say busy.
-      const status = await sessionStatus($)
-      if (status !== undefined && status !== 'idle') return false
+      if (await isHeldByStatus($, isHard)) return false
       // The checks took time themselves: the script that sends the signal looks at the tool shells once more.
-      if (pending === undefined || turnCount !== checkedAt) return false
+      if (pending === undefined || turnsBegun(isHard) !== checkedAt) return false
     } else if (pending !== undefined) await writeHandoff($, to, pending.reason)
     // The script looks for tool shells itself, in the shell that sends the signal: see END_SESSION_SCRIPT.
-    const hold: EndHold = !identity.isSdk ? 'none' : pending?.reason === 'rate_limit' ? 'commands' : 'all'
+    const hold: EndHold = !identity.isSdk || isHard ? 'none' : 'all'
     // Logged before the signal: after it, this process may not live to write a line.
-    await logDecision($, 'ends', { to, reason: pending?.reason, hold, outputLength })
-    if (identity.isSdk && (pending === undefined || turnCount !== endingTurn)) return false
+    await logDecision($, 'ends', { to, reason: pending?.reason, hold })
+    if (identity.isSdk && (pending === undefined || turnsBegun(isHard) !== endingTurn)) return false
     const ran = await $.process.run(endSessionArgv(hold), { timeoutMs: 10_000 })
     if (identity.isSdk && ran.exitCode === END_HELD_EXIT) {
       // A command runs that the record did not hold: the switch stays pending, and the next check tries again.
@@ -673,12 +709,15 @@ async function attemptSwitch($: EngineInterface): Promise<void> {
     return
   }
   if (identity.isSdk) {
-    const scheduledAt = turnCount
-    if (endingAt === scheduledAt) return
-    endingAt = scheduledAt
-    $.clock.after(sdkEndDelayMs(outputLength, EXIT_DELAY_MS), () => {
+    const isHard = isAtLimit()
+    const scheduledAt = turnsBegun(isHard)
+    // The two counts are not one: a schedule made at the threshold says nothing about one at a hard limit.
+    const schedule = `${isHard ? 'limit' : 'threshold'}:${scheduledAt}`
+    if (endingAt === schedule) return
+    endingAt = schedule
+    $.clock.after(sdkEndDelayMs(outputReadAt, await $.clock.now(), EXIT_DELAY_MS), () => {
       // A turn began meanwhile: its own end schedules the next try, a full delay after its result.
-      if (turnCount === scheduledAt) void endSession($, to)
+      if (turnsBegun(isHard) === scheduledAt) void endSession($, to)
     })
     return
   }
@@ -850,8 +889,9 @@ export const register: Register = (on, options) => {
   takenTurn = ''
   isStarted = false
   missedLimit = undefined
-  outputLength = 0
+  outputReadAt = 0
   turnCount = 0
+  ownTurnCount = 0
   endingAt = undefined
   isEnding = false
   isAskedAgain = false
@@ -1000,7 +1040,7 @@ export const register: Register = (on, options) => {
     turns.add(e.turnId)
     turnCount += 1
     if (e.agentId === undefined) {
-      outputLength = 0
+      ownTurnCount += 1
       await loadWork($)
       // One main turn at a time: an earlier one whose end was lost with an old copy is over.
       if (takenTurn !== e.turnId) turns.delete(takenTurn)
@@ -1013,7 +1053,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     turns.delete(e.turnId)
     if (e.agentId === undefined) {
-      outputLength += e.answer.length
+      await noteOutput($, e.answer.length)
       await changeWork($, current => ({
         ...current,
         turnId: current.turnId === e.turnId ? '' : current.turnId,
@@ -1080,7 +1120,7 @@ export const register: Register = (on, options) => {
     }
     try {
       const answer = result as { result?: unknown; deny?: unknown }
-      outputLength += JSON.stringify(answer.result ?? '').length
+      await noteOutput($, JSON.stringify(answer.result ?? '').length)
       const taskId = id === undefined || answer.deny !== undefined ? undefined : startedTaskId(e.tool, e, answer.result)
       if (id !== undefined && taskId !== undefined) {
         const kind = jobKindOf(e.tool)

@@ -31,10 +31,12 @@ import {
   ownsHandoff,
   parseToolShells,
   pickNext,
+  pipeClearAt,
   probeArgv,
   probeVerdict,
   rankCandidates,
   relaySignalArgv,
+  sdkEndDelayMs,
   sdkLogPath,
   sdkNextPath,
   startedTaskId,
@@ -326,6 +328,18 @@ describe('an SDK session', () => {
   })
 })
 
+describe('the wait for a slow host before an SDK session ends', () => {
+  test('it grows with output on its way, and output long read costs nothing', () => {
+    expect(sdkEndDelayMs(0, NOW, 750)).toBe(750)
+    const clearAt = pipeClearAt(0, NOW, 1_200_000)
+    expect(clearAt).toBe(NOW + 36_000)
+    expect(sdkEndDelayMs(clearAt, NOW, 750)).toBe(36_750)
+    expect(sdkEndDelayMs(clearAt, NOW + 60_000, 750)).toBe(750)
+    // More output adds to what the host still reads.
+    expect(pipeClearAt(clearAt, NOW + 1_000, 100_000)).toBe(NOW + 39_000)
+  })
+})
+
 describe('what holds an SDK session back', () => {
   test('the process list is counted by kind, and one that cannot be read is no empty list', () => {
     expect(parseToolShells('')).toEqual({ commands: 0, watches: 0 })
@@ -336,7 +350,7 @@ describe('what holds an SDK session back', () => {
 
   test('the script that ends the session carries the hold, and no line of either script holds the mark it looks for', () => {
     expect(endSessionArgv()).toEqual(['sh', '-c', END_SESSION_SCRIPT, 'sh', 'none'])
-    expect(endSessionArgv('commands').at(-1)).toBe('commands')
+    expect(endSessionArgv('all').at(-1)).toBe('all')
     expect(END_SESSION_SCRIPT).toContain(`exit ${END_HELD_EXIT}`)
     // A shell that runs the script would count itself as a tool shell.
     expect(END_SESSION_SCRIPT.includes('shell-snapshots/snapshot-')).toBe(false)
@@ -356,7 +370,7 @@ describe('what holds an SDK session back', () => {
     expect([jobKindOfTask('shell'), jobKindOfTask('monitor'), jobKindOfTask('workflow'), jobKindOfTask('subagent')]).toEqual(['command', 'watch', 'other', 'other'])
   })
 
-  test('at a hard limit a watch and a wakeup hold nothing; where the process list is the judge, it answers for commands and watches', () => {
+  test('every recorded job holds; where the process list is the judge, it answers for commands and watches', () => {
     const work = {
       ...NO_WORK,
       started: [
@@ -371,12 +385,10 @@ describe('what holds an SDK session back', () => {
         { id: 'b9', type: 'shell', status: 'completed', description: '' },
       ],
     }
-    expect(heldJobs(work, false, false)).toBe(6)
-    expect(heldJobs(work, true, false)).toBe(3)
+    expect(heldJobs(work, false)).toBe(6)
     // A job of no known kind (an older record, a call a new copy took over) always holds.
-    expect(heldJobs(work, false, true)).toBe(3)
-    expect(heldJobs(work, true, true)).toBe(2)
-    expect(heldJobs(NO_WORK, true, false)).toBe(0)
+    expect(heldJobs(work, true)).toBe(3)
+    expect(heldJobs(NO_WORK, false)).toBe(0)
   })
 
   test('the limit message is known by its words, and as a row by the model that never spoke it', () => {
