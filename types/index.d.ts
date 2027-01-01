@@ -81,6 +81,8 @@ export type Work = {
   continued?: string
   /** The accounts whose limit cut the work this session still tries to finish; empty once the model answered or a person wrote. */
   tried?: string[]
+  /** True in a terminal until the launcher's own prompt came, which asks to go on after a hard limit: no person wrote that one. */
+  isLauncherPromptDue?: boolean
   /** True once the process list showed a tool shell of this session: from then on it answers for commands and watches. */
   seesShells?: boolean
 }

@@ -483,5 +483,7 @@ describe('one login under two names', () => {
     const unknown = { a: { configDir: '/a' }, b: { configDir: '/b' }, c: { configDir: '/c', email: 'me@example.com' }, d: { configDir: '/d', ...login('org-1') } }
     expect(rankCandidates({}, unknown, 'a', NOW).map(c => c.account)).toEqual(['b', 'c', 'd'])
     expect(rankCandidates({}, unknown, 'c', NOW).map(c => c.account)).toEqual(['a', 'b', 'd'])
+    // One email can hold several organizations: without one on either side nobody knows.
+    expect(namesOfLogin({ c: unknown.c, e: { configDir: '/e', email: 'me@example.com' } }, 'c')).toEqual(['c'])
   })
 })

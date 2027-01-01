@@ -156,8 +156,6 @@ let isStarted = false
 let missedLimit: { message: string | undefined } | undefined
 /** When the host can have read what this session put out: an SDK session does not end before it. */
 let outputReadAt = 0
-/** True until the launcher's own prompt came, which asks to go on after a hard limit: no person wrote that one. */
-let isLauncherPromptDue = false
 /** Counts turns begun, agents' too: an SDK session's end, scheduled at one count, is off once another turn began. */
 let turnCount = 0
 /** The same without the agents' turns: what counts at a hard limit. */
@@ -413,8 +411,10 @@ async function writeHandoff($: EngineInterface, to: string, reason: Handoff['rea
   const text = JSON.stringify(handoff, null, 2) + '\n'
   // In a terminal the launcher reads the handoff and removes it. The mod of the next process learns from
   // the note what was tried, also under a launcher that an older version of this plugin started.
-  if (!identity.isSdk && reason === 'rate_limit' && notePath !== undefined) {
-    await $.fs.write(notePath, text).catch(error => $.ui.log(`could not note the accounts tried: ${String(error).slice(0, 200)}`))
+  // A switch that no limit asked for takes the note of an earlier one back.
+  if (!identity.isSdk && notePath !== undefined) {
+    const noting = reason === 'rate_limit' ? $.fs.write(notePath, text) : $.process.run(['rm', '-f', notePath], { timeoutMs: 5_000 })
+    await noting.catch(error => $.ui.log(`could not note the accounts tried: ${String(error).slice(0, 200)}`))
   }
   await $.fs.write(path, text)
   return true
@@ -430,14 +430,24 @@ async function takeTried($: EngineInterface): Promise<void> {
   await $.process.run(['rm', '-f', path], { timeoutMs: 5_000 })
   // A note that could not be removed is not taken a second time, after a reload of the mod.
   if (work.continued === note.at) return
-  isLauncherPromptDue = true
-  await changeWork($, current => ({ ...current, continued: note.at, tried: note.tried ?? [] }))
+  await changeWork($, current => ({ ...current, continued: note.at, tried: note.tried ?? [], isLauncherPromptDue: true }))
 }
 
 /** Every account counts again for the work of this session. */
 async function forgetTried($: EngineInterface): Promise<void> {
   if ((work.tried ?? []).length === 0) return
-  await changeWork($, current => ({ ...current, tried: [] })).catch(error => $.ui.log(`could not clear the accounts tried: ${String(error).slice(0, 200)}`))
+  await changeWork($, current => ({ ...current, tried: [], isLauncherPromptDue: false })).catch(error => $.ui.log(`could not clear the accounts tried: ${String(error).slice(0, 200)}`))
+}
+
+/**
+ * A prompt came. That of a person, or of the host, means that somebody decided to go on, so every account
+ * counts again. The launcher's own prompt, which comes first in a terminal, looks like a person's there.
+ */
+async function hearPrompt($: EngineInterface, origin: string): Promise<void> {
+  if (origin === 'plugin' || origin === 'task-notification') return
+  await loadWork($)
+  if (work.isLauncherPromptDue !== true) await forgetTried($)
+  else if (origin === 'composer') await changeWork($, current => ({ ...current, isLauncherPromptDue: false }))
 }
 
 /** The relay that started this very claude; a claude below it only inherits the variable. */
@@ -936,7 +946,6 @@ export const register: Register = (on, options) => {
   takenTurn = ''
   isStarted = false
   missedLimit = undefined
-  isLauncherPromptDue = false
   outputReadAt = 0
   turnCount = 0
   ownTurnCount = 0
@@ -1264,12 +1273,7 @@ export const register: Register = (on, options) => {
         background: current.background.filter(task => !ended.includes(task.id)),
       }))
     }
-    // The prompt of a person, or of the host: somebody decided to go on, so every account counts again. In a
-    // terminal the launcher's own prompt looks the same, and comes first.
-    if (e.origin.kind !== 'plugin' && e.origin.kind !== 'task-notification') {
-      if (isLauncherPromptDue) isLauncherPromptDue = false
-      else await forgetTried($)
-    }
+    await hearPrompt($, e.origin.kind).catch(error => $.ui.log(`prompt not heard: ${String(error).slice(0, 200)}`))
     const result = await next(e)
     // At a hard limit Claude Code can take a notification without a turn, so no turn's end follows it.
     if (ended.length > 0 && identity.isSdk) await attemptSwitch($)

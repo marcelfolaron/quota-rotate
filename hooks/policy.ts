@@ -60,9 +60,12 @@ export function modelLimitUntil(usage: AccountUsage | undefined, nowMs: number):
   return weekly !== undefined && Date.parse(weekly) > nowMs ? weekly : new Date(nowMs + MODEL_LIMIT_RETRY_MS).toISOString()
 }
 
-/** True when two entries hold one login, by email and organization: they share every limit, under whatever names. */
+/**
+ * True when two entries hold one login, by email and organization: they share every limit, under whatever
+ * names. Both must be known: one email can hold several organizations.
+ */
 function isSameLogin(a: RegistryAccount | undefined, b: RegistryAccount | undefined): boolean {
-  return a?.email !== undefined && a.email === b?.email && a.orgId === b.orgId
+  return a?.email !== undefined && a.orgId !== undefined && a.email === b?.email && a.orgId === b.orgId
 }
 
 /** The names of an account's login: its own, then every other entry that holds the same one. */

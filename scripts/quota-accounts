@@ -63,7 +63,7 @@ warn_same_login() { # warn_same_login <name> <dir>: two names for one login shar
   local twin
   twin="$(node -e '
     const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).accounts; const me = a[process.argv[2]];
-    const hit = Object.keys(a).find(n => n !== process.argv[2] && me.email && a[n].email === me.email && a[n].orgId === me.orgId);
+    const hit = Object.keys(a).find(n => n !== process.argv[2] && me.email && me.orgId && a[n].email === me.email && a[n].orgId === me.orgId);
     if (hit) console.log(hit)' "$REG" "$1")"
   [ -n "$twin" ] || return 0
   local logout="CLAUDE_CONFIG_DIR=$2 claude auth logout"

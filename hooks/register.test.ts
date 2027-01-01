@@ -605,6 +605,7 @@ describe('the accounts tried, in a terminal', () => {
     const clock = mock.clock(on, { now: NOW })
     await $.session.start(START)
     expect(h.files.has(NOTE)).toBe(false)
+    expect(h.kept?.isLauncherPromptDue).toBe(true)
     await $.prompt.submit({ text: 'a task ended', origin: { kind: 'task-notification' } } as never)
     await prompt($, 'Continue.')
     await limit($)
@@ -623,6 +624,28 @@ describe('the accounts tried, in a terminal', () => {
     await $.session.start(START)
     await limit($)
     expect(h.handoff()).toBeUndefined()
+  })
+
+  test('so does one before the launcher\'s prompt came, and a message of another session does not stand in for that prompt', async ($, on) => {
+    // The host's record as the copy of the mod before the reload left it, which took the note.
+    const h = host(on, LAUNCHER_ENV, files())
+    h.kept = { ...NO_WORK, continued: FRESH, tried: ['personal'], isLauncherPromptDue: true }
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.prompt.submit({ text: 'from another session', origin: { kind: 'peer' } } as never)
+    await prompt($, 'Continue.')
+    await limit($)
+    expect(h.handoff()).toBeUndefined()
+  })
+
+  test('a switch that a person asks for instead takes the note back', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note({ to: 'personal', tried: ['work'] }))
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    expect(h.files.has(NOTE)).toBe(true)
+    await $.command.run({ command: 'quota-switch', args: 'personal' } as never)
+    expect(h.handoff()).toEqual(expect.objectContaining({ to: 'personal', reason: 'manual' }))
+    expect(h.files.has(NOTE)).toBe(false)
   })
 
   test('a third account is told of both', async ($, on) => {
