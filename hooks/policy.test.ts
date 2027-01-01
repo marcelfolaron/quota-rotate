@@ -26,6 +26,7 @@ import {
   limitTextOf,
   matchAccount,
   modelLimitUntil,
+  namesOfLogin,
   NO_WORK,
   ownRelayPid,
   ownsHandoff,
@@ -106,6 +107,26 @@ describe('picking the next account', () => {
     expect(limitedModelOf("You've hit your Fable limit · resets Jan 2, 2027 at 1pm (America/New_York)")).toBe('fable')
     for (const text of ["You've hit your 5-hour limit · resets 3pm", "You've hit your weekly limit · resets 3pm", "You've hit your org's monthly spend limit", '', undefined])
       expect(limitedModelOf(text)).toBeUndefined()
+  })
+
+  // Every wording seen in 900 sessions of several plans (Claude Code up to 2.1.358), reset times as written.
+  test('a spend limit that names the model whose allowance ended is a limit of that model', async () => {
+    const at = 'Jan 6 at 3am (America/New_York)'
+    for (const text of [
+      `You've hit your Fable limit · resets ${at}`,
+      `You've hit your Fable limit · resets ${at}. /model to switch models.`,
+      `You've hit your Fable limit · resets ${at}. Switch to another model, or manage usage credits at https://example.com to continue.`,
+      `You've hit your org's monthly spend limit · manage it in admin settings on the web · your Fable limit resets ${at}. /model to switch models.`,
+      `You've hit your org's monthly spend limit · run /usage-credits to raise it, or visit https://example.com · your Fable limit resets ${at}. Switch to another model to continue.`,
+      `You've hit your org's monthly spend limit · run /usage-credits to ask your admin for a higher limit · your Fable limit resets ${at}. Switch to another model to continue.`,
+      `You've hit your monthly spend limit · raise it at clau.de/usage-credits · your Fable limit resets ${at}. Switch to another model to continue.`,
+      `You've hit your monthly spend limit · your Fable limit resets ${at}. /model to switch models.`,
+    ])
+      expect(limitedModelOf(text)).toBe('fable')
+    for (const whose of ["org's monthly spend", 'monthly spend', 'individual spend'])
+      for (const how of ['', ' · run /usage-credits to ask your admin for a higher limit', ' · run /usage-credits to raise it, or visit https://example.com', ' · manage it in admin settings on the web', ' · raise it at clau.de/usage-credits'])
+        for (const window of ['', ` · your weekly limit resets ${at}`, ' · your 5-hour limit resets 3pm (America/New_York)'])
+          expect(limitedModelOf(`You've hit your ${whose} limit${how}${window}`)).toBeUndefined()
   })
 
   test('a model limit lasts until the weekly window resets, or five hours when that is not known', async () => {
@@ -429,5 +450,40 @@ describe('the relay between an SDK host and this claude', () => {
     const registry = { a: { configDir: '/a' }, b: { configDir: '/b' } }
     expect(withoutTried(registry, ['a'])).toEqual({ a: { configDir: '/a', enabled: false }, b: { configDir: '/b' } })
     expect(pickNext({}, withoutTried(registry, ['a', 'b']), 'c', 0, 95)).toBeUndefined()
+  })
+})
+
+describe('one login under two names', () => {
+  const login = (orgId: string) => ({ email: 'me@example.com', orgId })
+  const registry = {
+    primary: { configDir: '/x/primary', ...login('org-1') },
+    twin: { configDir: '/x/twin', ...login('org-1') },
+    other: { configDir: '/x/other', ...login('org-2') },
+  }
+
+  test('the session\'s own login under another name is no candidate; the same email in another organization is', async () => {
+    expect(rankCandidates({}, registry, 'twin', NOW).map(c => c.account)).toEqual(['other'])
+    expect(rankCandidates({}, registry, 'other', NOW).map(c => c.account)).toEqual(['primary', 'twin'])
+  })
+
+  test('a tried account takes its second name along, and not the same email in another organization', async () => {
+    expect(namesOfLogin(registry, 'twin')).toEqual(['twin', 'primary'])
+    expect(namesOfLogin(registry, 'other')).toEqual(['other'])
+    expect(namesOfLogin(registry, 'gone')).toEqual(['gone'])
+  })
+
+  test('the newest reading of the login counts under both names', async () => {
+    const old = { ...reading('primary', { seven_day: { percentUsed: 10, resetsAt: LATER } }), observedAt: new Date(NOW - 4 * 86_400_000).toISOString() }
+    const full = { ...reading('twin', { seven_day: { percentUsed: 100, resetsAt: LATER } }), exhaustedModels: { fable: LATER } }
+    expect(pickNext({ primary: old, twin: full }, registry, 'other', NOW, 95)).toBeUndefined()
+    expect(rankCandidates({ primary: old, twin: full }, registry, 'other', NOW, 'claude-fable-5-2')).toEqual([])
+  })
+
+  test('entries without a known login are never taken for one account', async () => {
+    const unknown = { a: { configDir: '/a' }, b: { configDir: '/b' }, c: { configDir: '/c', email: 'me@example.com' }, d: { configDir: '/d', ...login('org-1') } }
+    expect(rankCandidates({}, unknown, 'a', NOW).map(c => c.account)).toEqual(['b', 'c', 'd'])
+    expect(rankCandidates({}, unknown, 'c', NOW).map(c => c.account)).toEqual(['a', 'b', 'd'])
+    // One email can hold several organizations: without one on either side nobody knows.
+    expect(namesOfLogin({ c: unknown.c, e: { configDir: '/e', email: 'me@example.com' } }, 'c')).toEqual(['c'])
   })
 })

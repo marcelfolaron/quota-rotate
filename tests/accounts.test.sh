@@ -24,6 +24,18 @@ out="$(bash "$ACCOUNTS" add work 2>&1)"
 assert_contains "$out" "already logged in" &&
 assert_contains "$(grep -c '\[auth\] \[login\]' "$LOG")" "1" "still one login" && ok
 
+begin "add warns when the login is registered already under another name, and registers it all the same"
+world
+FAKE_LOGIN_EMAIL=a@example.com FAKE_LOGIN_ORG=org-a bash "$ACCOUNTS" add work >/dev/null 2>&1
+out="$(FAKE_LOGIN_EMAIL=a@example.com FAKE_LOGIN_ORG=org-a bash "$ACCOUNTS" add twin 2>&1)"
+other="$(FAKE_LOGIN_EMAIL=a@example.com FAKE_LOGIN_ORG=org-b bash "$ACCOUNTS" add other 2>&1)"
+again="$(bash "$ACCOUNTS" add other 2>&1)"
+assert_contains "$out" "Registered 'twin'" &&
+assert_contains "$out" "'twin' has the same login as 'work'" &&
+assert_contains "$out" "CLAUDE_CONFIG_DIR=$BASE/twin claude auth logout" &&
+assert_contains "$out" "quota-accounts add twin" &&
+assert_not_contains "$other$again" "same login" "another organization, and the same name again" && ok
+
 begin "add default registers ~/.claude and runs claude with CLAUDE_CONFIG_DIR unset"
 world
 bash "$ACCOUNTS" add default >/dev/null 2>&1

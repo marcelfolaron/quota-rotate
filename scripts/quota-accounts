@@ -59,6 +59,18 @@ write_registry() { # write_registry <name> <dir> <status-json>
   ' "$REG" "$1" "$2" "${3:-}"
 }
 
+warn_same_login() { # warn_same_login <name> <dir>: two names for one login share every limit
+  local twin
+  twin="$(node -e '
+    const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).accounts; const me = a[process.argv[2]];
+    const hit = Object.keys(a).find(n => n !== process.argv[2] && me.email && me.orgId && a[n].email === me.email && a[n].orgId === me.orgId);
+    if (hit) console.log(hit)' "$REG" "$1")"
+  [ -n "$twin" ] || return 0
+  local logout="CLAUDE_CONFIG_DIR=$2 claude auth logout"
+  [ "$1" != "default" ] || logout="claude auth logout"
+  echo "'$1' has the same login as '$twin', so the two count as one account. To use another one here, run: $logout && quota-accounts add $1" >&2
+}
+
 case "$1" in
   add)
     name="${2:?quota-accounts add <name>}"
@@ -79,6 +91,7 @@ case "$1" in
     write_registry "$name" "$dir" "$status"
     echo "Registered '$name' -> $dir"
     node -e 'const s=JSON.parse(process.argv[1]); console.log("  " + [s.email, s.orgName, s.subscriptionType].filter(Boolean).join(" · "))' "$status"
+    warn_same_login "$name" "$dir"
     sync_mcp "$name" || echo "not every MCP change reached '$name'; run: quota-accounts sync-mcp $name" >&2
     ;;
   sync-mcp)

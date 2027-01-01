@@ -3,6 +3,7 @@
 // wait for an idle session, the signal that ends it, the pane and /quota-setup.
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import type { TestBody } from 'claude-code/testing'
 
 import type { AccountUsage, Handoff, Work } from '../types'
 import { END_HELD_EXIT, END_SESSION_SCRIPT, NO_WORK, OWN_PID_SCRIPT, PARENT_PID_SCRIPT, SHIM_MARKER, TOOL_SHELLS_SCRIPT } from './policy'
@@ -75,6 +76,8 @@ type Host = {
   ended: boolean
   /** While set, the write of an SDK session's note waits for it. */
   noteGate?: Promise<void>
+  /** When set, that write fails. */
+  noteFails?: boolean
   /** The prompts the mod submitted. */
   prompts: string[]
   /** The signals the mod sent to the relay, in order. */
@@ -137,7 +140,10 @@ function host(on: On, env: Record<string, string>, files: Record<string, string>
     return { value: text }
   })
   on('fs.write', async (_, e) => {
-    if (e.path.includes('/sdk-next/')) await state.noteGate
+    if (e.path.includes('/sdk-next/')) {
+      await state.noteGate
+      if (state.noteFails) throw new Error(`EACCES: ${e.path}`)
+    }
     state.files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -565,6 +571,222 @@ describe('a run that prints its answer and ends', () => {
   })
 })
 
+describe('the accounts tried, in a terminal', () => {
+  const NOTE = `${BASE}/sdk-next/sess-1.json`
+  const SPEND = "You've hit your org's monthly spend limit · run /usage-credits to raise it"
+  const FABLE = "You've hit your org's monthly spend limit · manage it in admin settings on the web · your Fable limit resets Jan 6 at 3am. /model to switch models."
+  /** What the mod before this one left: the limits of `tried` cut the work, and the session goes on as `work`. */
+  const note = (change: Partial<Handoff> = {}): Record<string, string> => ({
+    ...files(),
+    [NOTE]: JSON.stringify({ version: 1, from: 'personal', to: 'work', sessionId: 'sess-1', cwd: '/work', reason: 'rate_limit', at: FRESH, tried: ['personal'], ...change }),
+  })
+  const limit = ($: Parameters<TestBody>[0], text = SPEND) => $.classic.StopFailure({ error: 'rate_limit', last_assistant_message: text } as never)
+  /** A prompt as it comes from a terminal: the one that the launcher passes along looks the same. */
+  const prompt = ($: Parameters<TestBody>[0], text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
+  const row = (model: string, text: string, agentId?: string) =>
+    ({ door: 'response', origin: { kind: 'model', model }, uuid: 'u1', message: { type: 'assistant', content: [{ type: 'text', text }] }, ...(agentId === undefined ? {} : { agentId }) }) as never
+
+  test('a hard limit notes for the next process which account it cut; a switch at the threshold does not', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.measure(measure(96))
+    expect(h.handoff()?.reason).toBe('threshold')
+    expect(h.files.has(NOTE)).toBe(false)
+    await limit($)
+    await clock.advance(750)
+    expect(h.isEnded()).toBe(true)
+    expect(h.handoff()).toEqual(expect.objectContaining({ to: 'personal', reason: 'rate_limit' }))
+    expect(JSON.parse(h.files.get(NOTE)!)).toEqual(expect.objectContaining({ to: 'personal', sessionId: 'sess-1', tried: ['work'] }))
+  })
+
+  test('the work is not sent back to an account whose limit cut it, whatever its reading says', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    expect(h.files.has(NOTE)).toBe(false)
+    expect(h.kept?.isLauncherPromptDue).toBe(true)
+    await $.prompt.submit({ text: 'a task ended', origin: { kind: 'task-notification' } } as never)
+    await prompt($, 'Continue.')
+    await limit($)
+    await clock.advance(5_000)
+    expect(h.handoff()).toBeUndefined()
+    expect(h.isEnded()).toBe(false)
+    expect(h.toasts.at(-1)).toContain('no other account has headroom')
+    expect(h.toasts.at(-1)).not.toContain('%')
+  })
+
+  test('a reload of the mod keeps what was tried', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await $.session.start(START)
+    await limit($)
+    expect(h.handoff()).toBeUndefined()
+  })
+
+  test('so does one before the launcher\'s prompt came, and a message of another session does not stand in for that prompt', async ($, on) => {
+    // The host's record as the copy of the mod before the reload left it, which took the note.
+    const h = host(on, LAUNCHER_ENV, files())
+    h.kept = { ...NO_WORK, continued: FRESH, tried: ['personal'], isLauncherPromptDue: true }
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.prompt.submit({ text: 'from another session', origin: { kind: 'peer' } } as never)
+    await prompt($, 'Continue.')
+    await limit($)
+    expect(h.handoff()).toBeUndefined()
+  })
+
+  test('a switch that a person asks for instead takes the note back', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note({ to: 'personal', tried: ['work'] }))
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    expect(h.files.has(NOTE)).toBe(true)
+    await $.command.run({ command: 'quota-switch', args: 'personal' } as never)
+    expect(h.handoff()).toEqual(expect.objectContaining({ to: 'personal', reason: 'manual' }))
+    expect(h.files.has(NOTE)).toBe(false)
+  })
+
+  test('a third account is told of both', async ($, on) => {
+    const spare = { ...REGISTRY, accounts: { ...REGISTRY.accounts, spare: { configDir: `${BASE}/spare`, email: 'spare@example.com', orgId: 'org-s', enabled: true } } }
+    const h = host(on, LAUNCHER_ENV, { ...note(), [`${BASE}/accounts.json`]: JSON.stringify(spare), [`${BASE}/usage/spare.json`]: JSON.stringify(reading('spare', 60)) })
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await limit($)
+    expect(h.handoff()?.to).toBe('spare')
+    expect((JSON.parse(h.files.get(NOTE)!) as Handoff).tried).toEqual(['personal', 'work'])
+  })
+
+  test('once a person writes again, every account counts again', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await prompt($, 'try again')
+    await limit($)
+    expect(h.handoff()?.to).toBe('personal')
+  })
+
+  test('once the model answered, every account counts again: the turn may have worked for hours', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await $.turn.start({ text: 'Continue.', turnId: 't1' })
+    await $.session.append(row('claude-fable-5-2', 'Going on.'))
+    await limit($)
+    expect(h.handoff()?.to).toBe('personal')
+  })
+
+  test('the answer of an agent, or a line that Claude Code itself wrote, is no answer of the model', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await $.session.append(row('claude-haiku-5-5', 'Found it.', 'a1'))
+    await $.session.append(row('<synthetic>', 'No response requested.'))
+    await limit($)
+    expect(h.handoff()).toBeUndefined()
+  })
+
+  for (const [what, change] of [
+    ['for another account', { to: 'personal', tried: ['personal'] }],
+    ['for another session', { sessionId: 'sess-2' }],
+    ['more than an hour old', { at: new Date(NOW - 3_700_000).toISOString() }],
+    ['of a switch at the threshold', { reason: 'threshold' as const }],
+  ] as const) {
+    test(`a note ${what} says nothing about this process`, async ($, on) => {
+      const h = host(on, LAUNCHER_ENV, note(change as Partial<Handoff>))
+      mock.clock(on, { now: NOW })
+      await $.session.start(START)
+      await prompt($, 'Continue.')
+      await limit($)
+      expect(h.handoff()?.to).toBe('personal')
+    })
+  }
+
+  test('a claude below the session leaves the note alone', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    h.parentPid = '99'
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    expect(h.files.has(NOTE)).toBe(true)
+  })
+
+  test('a spend limit that names the model notes the model, and tells the person how to go on', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await prompt($, 'Continue.')
+    await limit($, FABLE)
+    expect((JSON.parse(h.files.get(`${BASE}/usage/work.json`)!) as AccountUsage).exhaustedModels).toBeDefined()
+    expect(h.handoff()).toBeUndefined()
+    expect(h.toasts.at(-1)).toContain('Fable')
+    expect(h.toasts.at(-1)).toContain('/model')
+    expect(h.statuses.at(-1)).toContain('/model')
+  })
+
+  test('the name the session was launched under is tried too, when its login belongs to another entry', async ($, on) => {
+    // `second` still names the login it had when it was registered; the live login is that of `work`.
+    const accounts = { work: REGISTRY.accounts.work, second: { configDir: `${BASE}/second`, email: 'before@example.com', orgId: 'org-b', enabled: true } }
+    const h = host(on, { ...LAUNCHER_ENV, QUOTA_ROTATE_ACCOUNT: 'second' }, {
+      [`${BASE}/accounts.json`]: JSON.stringify({ version: 1, accounts }),
+      [`${BASE}/usage/second.json`]: JSON.stringify(reading('second', 10)),
+    })
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await limit($)
+    expect(h.handoff()).toBeUndefined()
+  })
+
+  test('the account whose login that name had before is another one, and still a candidate', async ($, on) => {
+    const before = { email: 'before@example.com', orgId: 'org-b', enabled: true }
+    const accounts = { work: REGISTRY.accounts.work, second: { configDir: `${BASE}/second`, ...before }, real: { configDir: `${BASE}/real`, ...before } }
+    const h = host(on, { ...LAUNCHER_ENV, QUOTA_ROTATE_ACCOUNT: 'second' }, {
+      [`${BASE}/accounts.json`]: JSON.stringify({ version: 1, accounts }),
+      [`${BASE}/usage/real.json`]: JSON.stringify(reading('real', 10)),
+    })
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await limit($)
+    expect(h.handoff()?.to).toBe('real')
+    expect((JSON.parse(h.files.get(NOTE)!) as Handoff).tried).toEqual(['second', 'work'])
+  })
+
+  test('both names of a login that met its limit are tried', async ($, on) => {
+    const accounts = { ...REGISTRY.accounts, twin: { ...REGISTRY.accounts.work, configDir: `${BASE}/twin` } }
+    const h = host(on, LAUNCHER_ENV, { ...files(), [`${BASE}/accounts.json`]: JSON.stringify({ version: 1, accounts }) })
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await limit($)
+    expect(h.handoff()?.to).toBe('personal')
+    expect((JSON.parse(h.files.get(NOTE)!) as Handoff).tried).toEqual(['work', 'twin'])
+  })
+
+  test('a note that cannot be written costs the memory, not the switch', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, files())
+    h.noteFails = true
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await limit($)
+    await clock.advance(750)
+    expect(h.handoff()?.to).toBe('personal')
+    expect(h.isEnded()).toBe(true)
+  })
+
+  test('a record that cannot be kept costs the memory, not the start or the next limit', async ($, on) => {
+    const h = host(on, LAUNCHER_ENV, note())
+    h.writeFails = true
+    mock.clock(on, { now: NOW })
+    await $.session.start(START)
+    await $.session.append(row('claude-fable-5-2', 'Going on.'))
+    await limit($)
+    expect(h.handoff()?.to).toBe('personal')
+  })
+})
+
 describe('under an SDK host', () => {
   const NEXT = `${BASE}/sdk-next/sess-1.json`
   const SDK_ENV = { QUOTA_ROTATE_ACCOUNT: 'work', QUOTA_ROTATE_SDK_PID: '77', CLAUDE_CONFIG_DIR: `${BASE}/work` }
@@ -975,6 +1197,20 @@ describe('under an SDK host', () => {
     await limited('t2')
     expect(h.isEnded()).toBe(true)
     expect(noted(h)?.to).toBe('personal')
+  })
+
+  test('once the model answered after a switch, every account counts again, in the same turn too', async ($, on) => {
+    const h = host(on, CONTINUE_ENV, files())
+    h.parentPid = '55'
+    const clock = mock.clock(on, { now: NOW })
+    await $.session.start(SDK_START)
+    await $.turn.start({ text: 'Go on.', turnId: 't1' })
+    await $.session.append({ ...(LIMIT_ROW as object), uuid: 'u0', origin: { kind: 'model', model: 'claude-fable-5-2' } } as never)
+    await $.session.append(LIMIT_ROW)
+    await $.turn.complete({ ...turnDone('t1'), answer: '', reason: 'error' as const })
+    await clock.advance(800)
+    expect(h.isEnded()).toBe(true)
+    expect(noted(h)).toEqual(expect.objectContaining({ to: 'personal', tried: ['work'] }))
   })
 
   test('a limit that leaves the windows under the threshold is heard from its row alone; an answer that quotes it is not', async ($, on) => {

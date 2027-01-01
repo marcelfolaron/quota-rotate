@@ -34,6 +34,8 @@ import {
   hasReading,
   heldJobs,
   isInstalled,
+  isModelAnswer,
+  isNoteOfLaunch,
   isSdkSession,
   isStale,
   jobKindOf,
@@ -42,6 +44,7 @@ import {
   limitTextOf,
   matchAccount,
   modelLimitUntil,
+  namesOfLogin,
   NO_WORK,
   ownPidArgv,
   ownRelayPid,
@@ -64,6 +67,7 @@ import {
   SHIMS,
   shimScript,
   startedTaskId,
+  stayText,
   takenOver,
   toolShellsArgv,
   windowLabel,
@@ -88,6 +92,8 @@ const keptWork = atom({ plugin: 'quota-rotate', key: 'work' } as const, NO_WORK)
 
 type Identity = {
   me: string
+  /** The name the launcher started it under; `me` is another one when the login belongs to another entry. */
+  launchedAs: string
   configDir: string
   home: string
   baseDir: string
@@ -113,6 +119,7 @@ type Pending = {
 
 let identity: Identity = {
   me: 'default',
+  launchedAs: 'default',
   configDir: '',
   home: '',
   baseDir: '',
@@ -387,7 +394,8 @@ async function isOwnSdkSession($: EngineInterface, offered: string | undefined):
 }
 
 async function writeHandoff($: EngineInterface, to: string, reason: Handoff['reason']): Promise<boolean> {
-  const path = identity.isSdk ? sdkNextPath(identity.baseDir, await $.session.id()) : identity.handoffPath
+  const notePath = sdkNextPath(identity.baseDir, await $.session.id())
+  const path = identity.isSdk ? notePath : identity.handoffPath
   if (path === undefined) return false
   const handoff: Handoff = {
     version: 1,
@@ -398,9 +406,48 @@ async function writeHandoff($: EngineInterface, to: string, reason: Handoff['rea
     reason,
     at: new Date(await $.clock.now()).toISOString(),
   }
-  if (identity.isSdk && reason === 'rate_limit') handoff.tried = [...new Set([...(work.tried ?? []), identity.me])]
-  await $.fs.write(path, JSON.stringify(handoff, null, 2) + '\n')
+  // `launchedAs` by its name alone: when it is not `me`, its entry holds a login that it had before.
+  if (reason === 'rate_limit') handoff.tried = [...new Set([...(work.tried ?? []), identity.launchedAs, ...namesOfLogin(await read($, registry), identity.me)])]
+  const text = JSON.stringify(handoff, null, 2) + '\n'
+  // In a terminal the launcher reads the handoff and removes it. The mod of the next process learns from
+  // the note what was tried, also under a launcher that an older version of this plugin started.
+  // A switch that no limit asked for takes the note of an earlier one back.
+  if (!identity.isSdk && notePath !== undefined) {
+    const noting = reason === 'rate_limit' ? $.fs.write(notePath, text) : $.process.run(['rm', '-f', notePath], { timeoutMs: 5_000 })
+    await noting.catch(error => $.ui.log(`could not note the accounts tried: ${String(error).slice(0, 200)}`))
+  }
+  await $.fs.write(path, text)
   return true
+}
+
+/** In a terminal, after a switch at a hard limit: takes over which accounts were tried, from the note of the process before. */
+async function takeTried($: EngineInterface): Promise<void> {
+  if (identity.isSdk || identity.handoffPath === undefined) return
+  const sessionId = await $.session.id()
+  const path = sdkNextPath(identity.baseDir, sessionId)
+  const note = path === undefined ? undefined : parseJson<Handoff>((await readIfExists($, path)) ?? '')
+  if (path === undefined || note === undefined || !isNoteOfLaunch(note, sessionId, identity.launchedAs, await $.clock.now())) return
+  await $.process.run(['rm', '-f', path], { timeoutMs: 5_000 })
+  // A note that could not be removed is not taken a second time, after a reload of the mod.
+  if (work.continued === note.at) return
+  await changeWork($, current => ({ ...current, continued: note.at, tried: note.tried ?? [], isLauncherPromptDue: true }))
+}
+
+/** Every account counts again for the work of this session. */
+async function forgetTried($: EngineInterface): Promise<void> {
+  if ((work.tried ?? []).length === 0) return
+  await changeWork($, current => ({ ...current, tried: [], isLauncherPromptDue: false })).catch(error => $.ui.log(`could not clear the accounts tried: ${String(error).slice(0, 200)}`))
+}
+
+/**
+ * A prompt came. That of a person, or of the host, means that somebody decided to go on, so every account
+ * counts again. The launcher's own prompt, which comes first in a terminal, looks like a person's there.
+ */
+async function hearPrompt($: EngineInterface, origin: string): Promise<void> {
+  if (origin === 'plugin' || origin === 'task-notification') return
+  await loadWork($)
+  if (work.isLauncherPromptDue !== true) await forgetTried($)
+  else if (origin === 'composer') await changeWork($, current => ({ ...current, isLauncherPromptDue: false }))
 }
 
 /** The relay that started this very claude; a claude below it only inherits the variable. */
@@ -813,10 +860,11 @@ async function hearLimit($: EngineInterface, message: string | undefined, heardB
 async function meetLimit($: EngineInterface, message: string | undefined): Promise<void> {
   await refreshSnapshot($)
   await noteModelLimit($, message)
-  await maybeSwitch($, 'rate_limit', true)
+  await maybeSwitch($, 'rate_limit', true, { message })
 }
 
-async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForced: boolean): Promise<void> {
+/** `limit`: the message of the hard limit that asks for the switch. */
+async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForced: boolean, limit?: { message: string | undefined }): Promise<void> {
   if (identity.isProbe) return
   let nowMs = await $.clock.now()
   let snap = await read($, snapshot)
@@ -829,7 +877,7 @@ async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForc
     $.ui.status(mine >= 70 ? `${identity.me} at ${mine}% (switches at ${identity.switchAt}%)` : undefined)
     return
   }
-  const accounts = withoutTried(await read($, registry), work.tried ?? [])
+  const accounts = withoutTried(await read($, registry), [...(work.tried ?? []), identity.launchedAs])
   const model = await sessionModel($)
   let to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
   // A target chosen on a stale or missing reading is checked first: a probe is 5 s, a wrong handoff is a loop.
@@ -840,11 +888,12 @@ async function maybeSwitch($: EngineInterface, reason: Handoff['reason'], isForc
     to = pickNext(snap, accounts, identity.me, nowMs, identity.switchAt, model)
   }
   if (to === undefined) {
+    const { toast, status } = stayText(identity.me, mine, limit)
     if (nowMs - lastNagAt > NAG_MS) {
       lastNagAt = nowMs
-      $.ui.toast(`${identity.me} at ${mine}% and no other account has headroom`, { timeoutMs: 10_000 })
+      $.ui.toast(toast, { timeoutMs: 10_000 })
     }
-    $.ui.status(`${identity.me} at ${mine}%: no account with headroom`)
+    $.ui.status(status)
     return
   }
   await switchTo($, to, reason)
@@ -925,6 +974,7 @@ export const register: Register = (on, options) => {
       launcher.note = 'a single run under claude-rotate: it does not switch'
     }
     launcherNote = launcher.note
+    const launchedAs = accountNameOf({ account: await $.env.get('QUOTA_ROTATE_ACCOUNT'), configDir, home })
     identity = {
       ...identity,
       configDir,
@@ -933,7 +983,8 @@ export const register: Register = (on, options) => {
       handoffPath: launcher.path,
       isSdk,
       relayPid: isSdk ? await findRelay($, await $.env.get('QUOTA_ROTATE_RELAY_PID')) : undefined,
-      me: accountNameOf({ account: await $.env.get('QUOTA_ROTATE_ACCOUNT'), configDir, home }),
+      me: launchedAs,
+      launchedAs,
       claudeBin: (await $.env.get('CLAUDE_BIN')) ?? 'claude',
       isProbe,
       isInteractive: e.isInteractive,
@@ -944,6 +995,7 @@ export const register: Register = (on, options) => {
       isSwitching = true
       pending = { ...work.next, isAnnounced: true }
     }
+    if (!isProbe) await takeTried($).catch(error => $.ui.log(`could not read the accounts tried: ${String(error).slice(0, 200)}`))
     await loadRegistry($)
     await refreshSnapshot($)
     await identify($)
@@ -1205,6 +1257,8 @@ export const register: Register = (on, options) => {
   // The usage limit as a row of the conversation: the signal of an account that gets no StopFailure.
   on('session.append', async ($, e, next) => {
     const result = await next(e)
+    // This account does the work, maybe for hours: at its own limit a tried one can have been reset.
+    if (isModelAnswer(e)) await forgetTried($)
     const text = limitTextOf(e)
     if (text !== undefined) await hearLimit($, text, 'row').catch(error => $.ui.log(`limit not handled: ${String(error).slice(0, 200)}`))
     return result
@@ -1219,8 +1273,7 @@ export const register: Register = (on, options) => {
         background: current.background.filter(task => !ended.includes(task.id)),
       }))
     }
-    // The host's own prompt: a person decided to go on, so every account counts again.
-    if ((work.tried ?? []).length > 0 && e.origin.kind !== 'plugin' && e.origin.kind !== 'task-notification') await changeWork($, current => ({ ...current, tried: [] }))
+    await hearPrompt($, e.origin.kind).catch(error => $.ui.log(`prompt not heard: ${String(error).slice(0, 200)}`))
     const result = await next(e)
     // At a hard limit Claude Code can take a notification without a turn, so no turn's end follows it.
     if (ended.length > 0 && identity.isSdk) await attemptSwitch($)
