@@ -33,9 +33,14 @@ export function hasReading(usage: AccountUsage | undefined): boolean {
   return usage !== undefined && Object.keys(usage.windows).length > 0
 }
 
-/** The model family a limit message names (`You've hit your Fable limit`), or undefined for any other limit. */
+/**
+ * The model family whose allowance a limit message says is used up, or undefined for any other limit.
+ * With usage credits the message names their limit first and the model's after it: `You've hit your
+ * org's monthly spend limit · … · your Fable limit resets Jan 6`. Of the limits only a model's is
+ * written with a capital (`your weekly limit`, `your 5-hour limit`).
+ */
 export function limitedModelOf(message: string | undefined): string | undefined {
-  return /hit your ([A-Z][a-z]+) limit/.exec(message ?? '')?.[1]?.toLowerCase()
+  return /\byour ([A-Z][a-z]+) limit\b/.exec(message ?? '')?.[1]?.toLowerCase()
 }
 
 /** Whether this account is known to have no allowance left for `model` (a full id, `claude-fable-5-2`). */
@@ -55,13 +60,32 @@ export function modelLimitUntil(usage: AccountUsage | undefined, nowMs: number):
   return weekly !== undefined && Date.parse(weekly) > nowMs ? weekly : new Date(nowMs + MODEL_LIMIT_RETRY_MS).toISOString()
 }
 
+/** True when two entries hold one login, by email and organization: they share every limit, under whatever names. */
+function isSameLogin(a: RegistryAccount | undefined, b: RegistryAccount | undefined): boolean {
+  return a?.email !== undefined && a.email === b?.email && a.orgId === b.orgId
+}
+
+/** The names of an account's login: its own, then every other entry that holds the same one. */
+export function namesOfLogin(registry: Record<string, RegistryAccount>, account: string): string[] {
+  return [account, ...Object.keys(registry).filter(name => name !== account && isSameLogin(registry[name], registry[account]))]
+}
+
+/** The newest reading of an account's login: the one under its second name can be the newer one. */
+function readingOf(snapshot: Snapshot, registry: Record<string, RegistryAccount>, account: string): AccountUsage | undefined {
+  return namesOfLogin(registry, account)
+    .map(name => snapshot[name])
+    .filter(hasReading)
+    .sort((a, b) => Date.parse(b!.observedAt) - Date.parse(a!.observedAt))[0]
+}
+
 export type Candidate = { account: string; percent: number; isKnown: boolean }
 
 /**
  * Every account but `me`, emptiest first; a known reading outranks a guess at the same percent.
  * With a registry, only registered accounts are candidates: a reading alone (an unregistered
  * config dir that ran the mod) is shown but never switched to. An account that is out of `model`
- * is no candidate: the session would hit the same limit there and come straight back.
+ * is no candidate: the session would hit the same limit there and come straight back. Nor is the
+ * login of `me` under another name.
  */
 export function rankCandidates(
   snapshot: Snapshot,
@@ -73,12 +97,10 @@ export function rankCandidates(
   const names = new Set(Object.keys(registry).length > 0 ? Object.keys(registry) : Object.keys(snapshot))
   names.delete(me)
   return [...names]
-    .filter(account => registry[account]?.enabled !== false && !isOutOfModel(snapshot[account], model, nowMs))
-    .map(account => ({
-      account,
-      percent: bindingPercent(snapshot[account], nowMs),
-      isKnown: hasReading(snapshot[account]),
-    }))
+    .filter(account => registry[account]?.enabled !== false && !isSameLogin(registry[account], registry[me]))
+    .map(account => ({ account, usage: readingOf(snapshot, registry, account) }))
+    .filter(({ usage }) => !isOutOfModel(usage, model, nowMs))
+    .map(({ account, usage }) => ({ account, percent: bindingPercent(usage, nowMs), isKnown: hasReading(usage) }))
     .sort(
       (a, b) =>
         a.percent - b.percent || Number(b.isKnown) - Number(a.isKnown) || a.account.localeCompare(b.account),
@@ -373,13 +395,40 @@ export function withoutTried(registry: Record<string, RegistryAccount>, tried: r
   return Object.fromEntries(Object.entries(registry).map(([name, account]) => [name, tried.includes(name) ? { ...account, enabled: false } : account]))
 }
 
-/** How long the account noted for an SDK session counts: as long as a reading is trusted for a switch. */
+/**
+ * True when the accounts that `note` names as tried are those of the work this process goes on with: a
+ * hard limit ended the process before it, in this session, and the session was to go on under `account`.
+ */
+export function isNoteOfLaunch(note: Handoff, sessionId: string, account: string, nowMs: number): boolean {
+  const age = nowMs - Date.parse(note.at)
+  return note.version === 1 && note.sessionId === sessionId && note.to === account && note.reason === 'rate_limit' && age >= 0 && age < SDK_NEXT_MS
+}
+
+/**
+ * What to tell the person when no account is left to move to. `limit` is the message of a hard limit:
+ * the reading is not what stopped the session then, and a model's limit leaves the other models usable.
+ */
+export function stayText(me: string, percent: number, limit?: { message: string | undefined }): { toast: string; status: string } {
+  if (limit === undefined) return { toast: `${me} at ${percent}% and no other account has headroom`, status: `${me} at ${percent}%: no account with headroom` }
+  const family = limitedModelOf(limit.message)
+  if (family === undefined) {
+    return { toast: `${me} met a usage limit and no other account has headroom left to try`, status: `${me} at a usage limit: no account left to try` }
+  }
+  const model = family[0]!.toUpperCase() + family.slice(1)
+  return {
+    toast: `${me} is out of ${model} and no other account has headroom for it: /model picks another model`,
+    status: `no account left for ${model}: /model picks another model`,
+  }
+}
+
+/** How long the note of a switch counts: as long as a reading is trusted for a switch. */
 export const SDK_NEXT_MS = 3_600_000
 
 /**
- * Where the mod notes the account an SDK session goes on under, for the launch in which its host
- * resumes it. The readings alone can name the full account again: a limit can stop an account whose
- * windows still show headroom. Undefined for anything but a plain session id.
+ * Where the mod notes the account a session goes on under. For an SDK session the launch in which its
+ * host resumes it reads it: the readings alone can name the full account again, as a limit can stop an
+ * account whose windows still show headroom. In a terminal the next process's mod reads the tried
+ * accounts there, and removes it. Undefined for anything but a plain session id.
  */
 export function sdkNextPath(baseDir: string, sessionId: string): string | undefined {
   return /^[0-9A-Za-z-]+$/.test(sessionId) ? `${baseDir}/sdk-next/${sessionId}.json` : undefined
@@ -494,6 +543,11 @@ export function limitTextOf(row: {
     .map(block => ((block as { type?: unknown; text?: unknown } | null)?.type === 'text' ? String((block as { text?: unknown }).text ?? '') : ''))
     .join('')
   return isLimitMessage(text) ? text : undefined
+}
+
+/** True for a row that the session's own model answered: none of an agent's, nor a line that Claude Code wrote itself. */
+export function isModelAnswer(row: { door?: unknown; agentId?: unknown; origin?: { kind?: unknown; model?: unknown } | null }): boolean {
+  return row.door === 'response' && row.agentId === undefined && row.origin?.kind === 'model' && row.origin.model !== '<synthetic>'
 }
 
 /** What a session knows when nothing ran in it yet. */

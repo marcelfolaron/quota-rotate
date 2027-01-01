@@ -117,6 +117,14 @@ pending switch is waiting for.
 - The process ends with SIGTERM, which Claude Code treats as a normal session end. The
   `/exit` command is not used: with a background task running it opens a confirmation
   that nobody is there to answer.
+- At a hard limit an account gets the same work once: its reading can show headroom all the
+  same, as at an organization's spend limit. The mod leaves the accounts that were tried in
+  `sdk-next/<session>.json` for the next process. When every account had its try, the session
+  stays on the limit message. Once the model answers, or you write a prompt, every account
+  counts again. (Before 0.6.3 a session in a terminal went round between such accounts without end.)
+- Two names for one login (the same email and organization) count as one account: they share
+  every limit, and the newer reading counts for both. `quota-accounts add` says so when a login
+  is registered already.
 - After a rate-limit handoff the relaunch sends one prompt asking Claude to continue; a
   threshold handoff resumes idle. Your own flags go along. The prompt of the first launch
   (`cr "fix the tests"`), `--session-id` and `--fork-session` do not: the session already
@@ -195,7 +203,7 @@ properly: it gives each new claude its MCP servers, hooks and permission prompts
   the limit stays failed; the work goes on in a turn of claude's own.
   `QUOTA_ROTATE_RESUME_PROMPT` changes the text.
 - An account whose limit cut the work gets it once. When every account had its try, the
-  session stays on the limit message. A turn that ends well, or a prompt of the host, makes
+  session stays on the limit message. An answer of the model, or a prompt of the host, makes
   every account count again.
 - What the host sends while claude ends waits in the relay and goes to the next claude. A
   prompt of the host, or a stop, takes the place of the mod's own request.
@@ -232,7 +240,8 @@ end, and that the session goes on. Each line carries what the record held at tha
   mcp-sync/<name>.json   the MCP server and switch names that account got from default
   plugin-root            where the plugin lives right now, for the shims
   handoff.<pid>.json     one per running launcher, only during a handoff
-  sdk-next/<id>.json     the next account of a session that an SDK host resumes
+  sdk-next/<id>.json     the next account of a session that an SDK host resumes, and the
+                         accounts tried when a hard limit moved a session
   sdk-log/<id>.jsonl     what the mod decided at each switch of that session (kept a week)
   <name>/                a CLAUDE_CONFIG_DIR per extra account
   <name>/.claude.json    that account's login state and MCP servers (Claude Code's file)
@@ -372,7 +381,10 @@ usage limit; it fails instead.
   Opus), so an account can be out of one model with room in its windows. The mod learns it when a
   turn hits the limit, notes it in the account's usage file until the weekly window resets, and
   does not move a session on that model there. An account nobody has hit the limit on yet can still
-  be chosen; the session then moves once more.
+  be chosen; the session then moves once more. When no account has the model left, the session
+  stays and says so: `/model` picks another model, which the same account can still answer.
+  (Before 0.6.3 a limit that came with a spend limit, "… monthly spend limit · … · your Fable limit
+  resets …", was not read as the model's.)
 - **Tokens outrank logins.** Do not keep `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`
   in your shell: both override every account's login. The launcher unsets them for its run.
 - **Headroom can run out.** When no other account is at least 20 points under the
